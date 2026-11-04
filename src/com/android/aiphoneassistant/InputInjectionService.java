@@ -16,6 +16,9 @@
 
 package com.android.aiphoneassistant;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.hardware.input.InputManager;
 import android.os.SystemClock;
 import android.util.Log;
@@ -176,8 +179,12 @@ public class InputInjectionService {
     }
 
     private void injectKeyEvent(int action, int keyCode, long downTime) {
+        injectKeyEvent(action, keyCode, downTime, 0);
+    }
+
+    private void injectKeyEvent(int action, int keyCode, long downTime, int metaState) {
         long now = SystemClock.uptimeMillis();
-        KeyEvent event = new KeyEvent(downTime, now, action, keyCode, 0, 0, 0, 0,
+        KeyEvent event = new KeyEvent(downTime, now, action, keyCode, 0, metaState, 0, 0,
                 KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD);
         injectInputEvent(event);
     }
@@ -265,16 +272,38 @@ public class InputInjectionService {
     }
 
     /**
-     * Type text by injecting keyboard events derived from the virtual keyboard
-     * character map. Only characters the keyboard layout can produce (ASCII and
-     * common Latin punctuation) can be typed; other scripts require an IME and
-     * are not supported by this injection path.
+     * Type text into the focused field.
+     *
+     * ASCII strings are typed through the virtual keyboard character map. Any
+     * text containing non-ASCII characters (Chinese, emoji, ...) or very long
+     * strings cannot be produced by that map - those are put on the clipboard
+     * and pasted with Ctrl+V, which is what makes CJK search boxes usable.
      */
     public void textInput(String text) {
         if (text == null || text.isEmpty()) {
             return;
         }
         Log.i(TAG, "Inputting text of length " + text.length());
+        // Native accessibility path for ALL text, ASCII included: the old
+        // KeyCharacterMap route loses characters when a third-party IME (e.g.
+        // a Chinese keyboard) consumes the injected key events.
+        TextInputAccessibilityService.ensureEnabled(mParentService);
+        if (TextInputAccessibilityService.setFocusedText(text)) {
+            Log.i(TAG, "Text set through accessibility ACTION_SET_TEXT");
+            return;
+        }
+        // Fallback 2: clipboard + accessibility ACTION_PASTE (native action).
+        if (pasteViaClipboard(text)) {
+            Log.i(TAG, "Text pasted through accessibility ACTION_PASTE");
+            return;
+        }
+        // Fallback 3: clipboard + the dedicated KEYCODE_PASTE key.
+        if (keycodePasteFromClipboard(text)) {
+            Log.i(TAG, "Text pasted through KEYCODE_PASTE");
+            return;
+        }
+        Log.w(TAG, "All native text input paths failed; "
+                + "falling back to KeyCharacterMap (ASCII only)");
         try {
             KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
             KeyEvent[] events = kcm.getEvents(text.toCharArray());
@@ -323,6 +352,70 @@ public class InputInjectionService {
         mLastTouchX = x;
         mLastTouchY = endY;
         mLastTouchTime = downTime;
+    }
+
+    private static boolean isAsciiText(String text) {
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 0x20 || c > 0x7e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Put the text on the clipboard and ask the focused editable view to paste
+     * it through the accessibility ACTION_PASTE action. This is the native
+     * fallback for fields that reject ACTION_SET_TEXT: no Ctrl+V key events.
+     */
+    private boolean pasteViaClipboard(String text) {
+        try {
+            ClipboardManager clipboard = (ClipboardManager)
+                    mParentService.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null) {
+                Log.w(TAG, "No ClipboardManager");
+                return false;
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("AIPhoneAssistant", text));
+            if (sleepCancellable(120)) {
+                return true;
+            }
+            if (TextInputAccessibilityService.pasteFocused()) {
+                Log.i(TAG, "Pasted " + text.length() + " chars through ACTION_PASTE");
+                return true;
+            }
+            Log.w(TAG, "ACTION_PASTE was rejected by the focused field");
+            return false;
+        } catch (Exception e) {
+            Log.w(TAG, "Clipboard paste failed", e);
+            return false;
+        }
+    }
+
+    /** Last-resort paste: clipboard + the platform KEYCODE_PASTE key. */
+    private boolean keycodePasteFromClipboard(String text) {
+        try {
+            ClipboardManager clipboard = (ClipboardManager)
+                    mParentService.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null) {
+                Log.w(TAG, "No ClipboardManager for KEYCODE_PASTE");
+                return false;
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("AIPhoneAssistant", text));
+            if (sleepCancellable(120)) {
+                return true;
+            }
+            long t = SystemClock.uptimeMillis();
+            injectKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, t);
+            sleepCancellable(40);
+            injectKeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, t);
+            sleepCancellable(80);
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "KEYCODE_PASTE failed", e);
+            return false;
+        }
     }
 
     private int getKeyCodeForChar(char c) {
