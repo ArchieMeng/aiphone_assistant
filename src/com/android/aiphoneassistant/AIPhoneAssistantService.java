@@ -182,6 +182,7 @@ public class AIPhoneAssistantService extends Service {
         mFrameDetector = new FrameChangeDetector();
         mOverlayController = new OverlayController(this, mMainHandler);
         mChatStore = new ChatStore(this);
+        TextInputAccessibilityService.ensureEnabled(this);
 
         createNotificationChannels();
     }
