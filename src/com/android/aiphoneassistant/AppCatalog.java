@@ -942,20 +942,19 @@ public final class AppCatalog {
             try {
                 Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(trimmed));
                 view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                // Prefer a handler inside the requested app; fall back to any
-                // handler (e.g. the browser for an https link).
+                // Only open an explicit URI inside the requested app so query
+                // parameters (tokens, ids, search terms) cannot leak elsewhere.
                 view.setPackage(app.pkg);
                 List<ResolveInfo> inApp = pm.queryIntentActivities(view, 0);
                 if (inApp != null && !inApp.isEmpty()) {
                     return view;
                 }
-                Intent any = new Intent(Intent.ACTION_VIEW, Uri.parse(trimmed));
-                any.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (!pm.queryIntentActivities(any, 0).isEmpty()) {
-                    return any;
-                }
+                Log.w(TAG, "App " + app.pkg + " does not handle uri " + trimmed
+                        + "; refusing to hand it to another app");
+                return null;
             } catch (Exception e) {
                 Log.w(TAG, "Bad uri " + uri + ": " + e.getMessage());
+                return null;
             }
         }
 

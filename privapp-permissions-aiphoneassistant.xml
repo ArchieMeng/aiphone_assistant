@@ -27,5 +27,8 @@
 
         <!-- Input injection (InputManager.injectInputEvent) -->
         <permission name="android.permission.INJECT_EVENTS" />
+
+        <!-- Auto-enabling TextInputAccessibilityService -->
+        <permission name="android.permission.WRITE_SECURE_SETTINGS" />
     </privapp-permissions>
 </permissions>

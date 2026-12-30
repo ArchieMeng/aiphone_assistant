@@ -306,6 +306,7 @@ public class SettingsActivity extends Activity {
         if (mProviderText != null) {
             mProviderText.setText(providerDisplayValue());
         }
+        updateDisplay();
         Toast.makeText(this, "Provider set to " + model, Toast.LENGTH_SHORT).show();
     }
 

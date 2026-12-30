@@ -333,10 +333,10 @@ public class InputInjectionService {
     /**
      * Type text into the focused field.
      *
-     * ASCII strings are typed through the virtual keyboard character map. Any
-     * text containing non-ASCII characters (Chinese, emoji, ...) or very long
-     * strings cannot be produced by that map - those are put on the clipboard
-     * and pasted with Ctrl+V, which is what makes CJK search boxes usable.
+     * Tries the accessibility API ({@code ACTION_SET_TEXT}, then clipboard +
+     * {@code ACTION_PASTE}) first so Unicode and CJK text work regardless of
+     * the active IME, then falls back to clipboard + {@code KEYCODE_PASTE},
+     * and finally {@link KeyCharacterMap} for ASCII-only legacy input.
      */
     public void textInput(String text) {
         if (text == null || text.isEmpty()) {
@@ -347,18 +347,32 @@ public class InputInjectionService {
         // KeyCharacterMap route loses characters when a third-party IME (e.g.
         // a Chinese keyboard) consumes the injected key events.
         TextInputAccessibilityService.ensureEnabled(mParentService);
-        if (TextInputAccessibilityService.setFocusedText(text)) {
-            Log.i(TAG, "Text set through accessibility ACTION_SET_TEXT");
-            return;
-        }
-        // Fallback 2: clipboard + accessibility ACTION_PASTE (native action).
-        if (pasteViaClipboard(text)) {
-            Log.i(TAG, "Text pasted through accessibility ACTION_PASTE");
-            return;
+        if (TextInputAccessibilityService.isConnected()) {
+            if (TextInputAccessibilityService.setFocusedText(text)) {
+                Log.i(TAG, "Text set through accessibility ACTION_SET_TEXT");
+                return;
+            }
+            if (mAborted) {
+                return;
+            }
+            // Fallback 2: clipboard + accessibility ACTION_PASTE (native action).
+            if (pasteViaClipboard(text)) {
+                Log.i(TAG, "Text pasted through accessibility ACTION_PASTE");
+                return;
+            }
+            if (mAborted) {
+                return;
+            }
+        } else {
+            Log.w(TAG, "Text accessibility service not connected yet; skipping "
+                    + "ACTION_SET_TEXT / ACTION_PASTE");
         }
         // Fallback 3: clipboard + the dedicated KEYCODE_PASTE key.
         if (keycodePasteFromClipboard(text)) {
             Log.i(TAG, "Text pasted through KEYCODE_PASTE");
+            return;
+        }
+        if (mAborted) {
             return;
         }
         Log.w(TAG, "All native text input paths failed; "
@@ -413,20 +427,10 @@ public class InputInjectionService {
         mLastTouchTime = downTime;
     }
 
-    private static boolean isAsciiText(String text) {
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (c < 0x20 || c > 0x7e) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /**
      * Put the text on the clipboard and ask the focused editable view to paste
      * it through the accessibility ACTION_PASTE action. This is the native
-     * fallback for fields that reject ACTION_SET_TEXT: no Ctrl+V key events.
+     * fallback for fields that reject ACTION_SET_TEXT: no synthetic Ctrl+V keys.
      */
     private boolean pasteViaClipboard(String text) {
         try {
@@ -438,7 +442,7 @@ public class InputInjectionService {
             }
             clipboard.setPrimaryClip(ClipData.newPlainText("AIPhoneAssistant", text));
             if (sleepCancellable(120)) {
-                return true;
+                return false;
             }
             if (TextInputAccessibilityService.pasteFocused()) {
                 Log.i(TAG, "Pasted " + text.length() + " chars through ACTION_PASTE");
@@ -463,13 +467,15 @@ public class InputInjectionService {
             }
             clipboard.setPrimaryClip(ClipData.newPlainText("AIPhoneAssistant", text));
             if (sleepCancellable(120)) {
-                return true;
+                return false;
             }
             long t = SystemClock.uptimeMillis();
             injectKeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PASTE, t);
-            sleepCancellable(40);
+            boolean aborted = sleepCancellable(40);
             injectKeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_PASTE, t);
-            sleepCancellable(80);
+            if (aborted || sleepCancellable(80) || mAborted) {
+                return false;
+            }
             return true;
         } catch (Exception e) {
             Log.w(TAG, "KEYCODE_PASTE failed", e);
@@ -721,8 +727,10 @@ public class InputInjectionService {
         public android.graphics.PointF getPrimaryPoint() {
             switch (type) {
                 case TAP:
+                case DOUBLE_TAP:
                 case LONG_PRESS:
                 case SWIPE:
+                case DRAG:
                 case SCROLL:
                     return new android.graphics.PointF(x, y);
                 default:
