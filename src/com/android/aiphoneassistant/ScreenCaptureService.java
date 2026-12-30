@@ -16,7 +16,6 @@
 
 package com.android.aiphoneassistant;
 
-import android.annotation.SuppressLint;
 import android.graphics.Bitmap;
 import android.graphics.Point;
 import android.hardware.display.DisplayManager;
@@ -25,25 +24,36 @@ import android.util.Log;
 import android.view.Display;
 import android.view.IWindowManager;
 import android.view.WindowManagerGlobal;
-import android.window.ScreenCapture;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 
 /**
  * Screen capture via the platform's WindowManager capture API.
  *
- * This app is built with platform_apis: true and signed with the platform
- * certificate, so it calls the @hide capture API directly — no reflection.
- * The SurfaceControl.screenshot() overloads that older versions of this code
- * looked up via reflection were removed from the framework in Android 12+;
- * on Android 13..15 the supported path for a platform app is
- * IWindowManager.captureDisplay(), which enforces READ_FRAME_BUFFER
- * (granted via the privapp-permissions XML).
+ * <p>The capture classes moved between Android releases: Android 13..16 expose
+ * {@code android.window.ScreenCapture}, while Android 17 (cp2a) replaced it
+ * with {@code android.window.ScreenCaptureInternal}. Referencing either class
+ * directly makes the app compile only against one Android version (and the old
+ * symbol crashes with NoClassDefFoundError on 17), so both are accessed
+ * through reflection here:
  *
- * As a fallback (only if the WindowManager path fails), a mirror VirtualDisplay
- * feeding an ImageReader is created lazily by the caller; this class only
- * implements the primary path and keeps display metrics for the rest of the app.
+ * <ul>
+ *   <li>try {@code android.window.ScreenCaptureInternal} first (Android 17+),</li>
+ *   <li>fall back to {@code android.window.ScreenCapture} (Android 13..16).</li>
+ * </ul>
+ *
+ * <p>The rest of the pipeline is version independent: a synchronous listener
+ * captures the default display through {@code IWindowManager.captureDisplay()}
+ * (READ_FRAME_BUFFER is granted to this platform-signed app) and the resulting
+ * {@code ScreenshotHardwareBuffer} is copied into a software bitmap so later
+ * pixel access (scaling, diffing, JPEG encode) works everywhere.
  */
 public class ScreenCaptureService {
     private static final String TAG = "AIPhoneAssistant.ScreenCap";
+
+    private static final String CAPTURE_INTERNAL_CLASS = "android.window.ScreenCaptureInternal";
+    private static final String CAPTURE_LEGACY_CLASS = "android.window.ScreenCapture";
 
     private final AIPhoneAssistantService mParentService;
     private boolean mInitialized = false;
@@ -52,6 +62,9 @@ public class ScreenCaptureService {
     private int mDisplayWidth = 0;
     private int mDisplayHeight = 0;
     private int mDisplayDensityDpi = 0;
+
+    /** Resolved once: {captureClass, argsBuilderCtor, createSyncListener, captureDisplay}. */
+    private Object[] mCaptureApi;
 
     public ScreenCaptureService(AIPhoneAssistantService parent) {
         mParentService = parent;
@@ -96,28 +109,12 @@ public class ScreenCaptureService {
             initialize();
         }
         try {
-            IWindowManager wms = WindowManagerGlobal.getWindowManagerService();
-            // Raw builder type: the framework's CaptureArgs.Builder is generic for
-            // subclassing; plain CaptureArgs need no extra arguments.
-            @SuppressLint("unchecked")
-            ScreenCapture.CaptureArgs args = new ScreenCapture.CaptureArgs.Builder().build();
-            ScreenCapture.SynchronousScreenCaptureListener listener =
-                    ScreenCapture.createSyncCaptureListener();
-            wms.captureDisplay(Display.DEFAULT_DISPLAY, args, listener);
-
-            ScreenCapture.ScreenshotHardwareBuffer buffer = listener.getBuffer();
-            if (buffer == null) {
-                return null;
+            Bitmap captured = captureViaWindowManager();
+            if (captured != null) {
+                return captured;
             }
-            Bitmap hardwareBitmap = buffer.asBitmap();
-            if (hardwareBitmap == null) {
-                return null;
-            }
-            // asBitmap() wraps a HardwareBuffer; copy to a software bitmap so that
-            // later pixel access (scaling, diffing, JPEG encode) works everywhere.
-            Bitmap software = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false);
-            hardwareBitmap.recycle();
-            return software;
+            Log.w(TAG, "WindowManager capture returned no frame");
+            return null;
         } catch (SecurityException e) {
             Log.e(TAG, "Not allowed to capture display - check READ_FRAME_BUFFER grant", e);
             return null;
@@ -125,6 +122,122 @@ public class ScreenCaptureService {
             Log.e(TAG, "Error capturing frame", e);
             return null;
         }
+    }
+
+    /**
+     * Version-independent capture: resolve the platform capture class that
+     * exists on this device, build CaptureArgs, create a sync listener, call
+     * {@code IWindowManager.captureDisplay()} and copy the buffer to a bitmap.
+     */
+    private Bitmap captureViaWindowManager() throws Exception {
+        Object[] api = resolveCaptureApi();
+        if (api == null) {
+            Log.e(TAG, "No platform screen-capture class found (tried "
+                    + CAPTURE_INTERNAL_CLASS + " and " + CAPTURE_LEGACY_CLASS + ")");
+            return null;
+        }
+        Constructor<?> builderCtor = (Constructor<?>) api[1];
+        Method createSyncListener = (Method) api[2];
+        Method captureDisplay = (Method) api[3];
+
+        Object builder = builderCtor.newInstance();
+        Method build = builder.getClass().getMethod("build");
+        Object args = build.invoke(builder);
+        Object listener = createSyncListener.invoke(null);
+
+        IWindowManager wms = WindowManagerGlobal.getWindowManagerService();
+        captureDisplay.invoke(wms, Display.DEFAULT_DISPLAY, args, listener);
+
+        Method getBuffer = findMethodInHierarchy(listener.getClass(), "getBuffer");
+        if (getBuffer == null) {
+            Log.e(TAG, "SynchronousScreenCaptureListener.getBuffer() not found");
+            return null;
+        }
+        Object buffer = getBuffer.invoke(listener);
+        if (buffer == null) {
+            return null;
+        }
+        Method asBitmap = findMethodInHierarchy(buffer.getClass(), "asBitmap");
+        if (asBitmap == null) {
+            Log.e(TAG, "ScreenshotHardwareBuffer.asBitmap() not found");
+            return null;
+        }
+        Object bitmap = asBitmap.invoke(buffer);
+        if (!(bitmap instanceof Bitmap)) {
+            return null;
+        }
+        Bitmap hardwareBitmap = (Bitmap) bitmap;
+        // asBitmap() wraps a HardwareBuffer; copy to a software bitmap so that
+        // later pixel access (scaling, diffing, JPEG encode) works everywhere.
+        Bitmap software = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false);
+        hardwareBitmap.recycle();
+        return software;
+    }
+
+    /**
+     * Resolve {captureClass, CaptureArgs.Builder ctor, createSyncCaptureListener,
+     * IWindowManager.captureDisplay method} for the running Android version.
+     */
+    private Object[] resolveCaptureApi() {
+        if (mCaptureApi != null) {
+            return (Object[]) mCaptureApi;
+        }
+        for (String className : new String[]{CAPTURE_INTERNAL_CLASS, CAPTURE_LEGACY_CLASS}) {
+            try {
+                Class<?> captureClass = Class.forName(className);
+                Class<?> builderClass = Class.forName(className + "$CaptureArgs$Builder");
+                Constructor<?> builderCtor = builderClass.getDeclaredConstructor();
+                builderCtor.setAccessible(true);
+                Method createSyncListener = captureClass.getDeclaredMethod(
+                        "createSyncCaptureListener");
+                createSyncListener.setAccessible(true);
+                Class<?> argsClass = Class.forName(className + "$CaptureArgs");
+                Method captureDisplay = findCaptureDisplayMethod(argsClass);
+                if (captureDisplay == null) {
+                    Log.w(TAG, "IWindowManager.captureDisplay not found for " + className);
+                    continue;
+                }
+                captureDisplay.setAccessible(true);
+                mCaptureApi = new Object[]{captureClass, builderCtor, createSyncListener,
+                        captureDisplay};
+                Log.i(TAG, "Screen capture backend: " + className);
+                return mCaptureApi;
+            } catch (ClassNotFoundException e) {
+                // Class does not exist on this Android version: try the next one.
+            } catch (Exception e) {
+                Log.w(TAG, "Cannot resolve capture API " + className, e);
+            }
+        }
+        return null;
+    }
+
+    /** Find IWindowManager.captureDisplay(int, CaptureArgs, ScreenCaptureListener). */
+    private static Method findCaptureDisplayMethod(Class<?> argsClass) {
+        for (Method method : IWindowManager.class.getMethods()) {
+            if (!"captureDisplay".equals(method.getName())) {
+                continue;
+            }
+            Class<?>[] params = method.getParameterTypes();
+            if (params.length == 3
+                    && (params[0] == int.class || params[0] == Integer.class)
+                    && params[1].isAssignableFrom(argsClass)) {
+                return method;
+            }
+        }
+        return null;
+    }
+
+    private static Method findMethodInHierarchy(Class<?> type, String name) {
+        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+            try {
+                Method method = c.getDeclaredMethod(name);
+                method.setAccessible(true);
+                return method;
+            } catch (NoSuchMethodException ignored) {
+                // keep walking up
+            }
+        }
+        return null;
     }
 
     /** Display width in real pixels. */
