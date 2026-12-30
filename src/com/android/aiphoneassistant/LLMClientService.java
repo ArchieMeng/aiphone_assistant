@@ -124,15 +124,17 @@ public class LLMClientService {
     private static final String COORD =
             "{\"type\":\"integer\",\"minimum\":0,\"maximum\":1000}";
     private static final String ACTION_SCHEMA = "{\"type\":\"object\",\"properties\":{"
-            + "\"action\":{\"type\":\"string\",\"enum\":[\"tap\",\"swipe\","
+            + "\"action\":{\"type\":\"string\",\"enum\":[\"tap\",\"swipe\",\"drag\","
             + "\"long_press\",\"double_tap\",\"scroll\",\"key_press\",\"text_input\","
-            + "\"wait\",\"open_uri\",\"expand_notifications\",\"expand_quick_settings\","
+            + "\"open_app\",\"open_shortcut\",\"list_apps\",\"open_uri\","
+            + "\"expand_notifications\",\"expand_quick_settings\",\"wait\","
             + "\"none\",\"done\"]},"
             + "\"x\":" + COORD + ",\"y\":" + COORD + ","
             + "\"endX\":" + COORD + ",\"endY\":" + COORD + ","
             + "\"deltaY\":{\"type\":\"integer\"},\"durationMs\":{\"type\":\"integer\"},"
             + "\"key\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},"
-            + "\"uri\":{\"type\":\"string\"},"
+            + "\"app\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"},"
+            + "\"shortcut\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},"
             + "\"summary\":{\"type\":\"string\"}},"
             + "\"required\":[\"action\"],\"additionalProperties\":false}";
 
@@ -234,17 +236,17 @@ public class LLMClientService {
      */
     public void analyzeScreen(Bitmap screenshot, int screenW, int screenH, String task,
             List<String> recentActions, LLMCallback callback) {
-        analyzeScreen(screenshot, screenW, screenH, task, recentActions, false, callback);
+        analyzeScreen(screenshot, screenW, screenH, task, recentActions, null, false, callback);
     }
 
     /**
-     * Like the 6-argument overload, but with a fast/strong cascade hint: when
-     * {@code preferStrong} is true and a strong model is configured, that model
-     * serves this round. The caller escalates after repeated "none" answers,
-     * request failures or a stale-screen watchdog round.
+     * Like the 6-argument overload, but also forwards {@code observations}
+     * (results reported earlier by device actions such as list_apps / open_app)
+     * and the fast/strong cascade hint ({@code preferStrong}).
      */
     public void analyzeScreen(Bitmap screenshot, int screenW, int screenH, String task,
-            List<String> recentActions, boolean preferStrong, LLMCallback callback) {
+            List<String> recentActions, List<String> observations, boolean preferStrong,
+            LLMCallback callback) {
         SharedPreferences prefs = getPrefs(mContext);
         String endpoint = prefs.getString(KEY_ENDPOINT, "").trim();
         String apiKey = prefs.getString(KEY_API_KEY, "").trim();
@@ -304,10 +306,10 @@ public class LLMClientService {
                 int coordW = localBackend ? NORMALIZED_COORDS : scaled.getWidth();
                 int coordH = localBackend ? NORMALIZED_COORDS : scaled.getHeight();
                 // Static instructions are the cacheable system message; the
-                // per-round task/history are the user message.
+                // per-round task/history/observations are the user message.
                 String instructions = buildInstructions(localBackend, escalatedRound);
                 String prompt = buildUserPrompt(task, scaled.getWidth(),
-                        scaled.getHeight(), recentActions);
+                        scaled.getHeight(), recentActions, observations);
                 String response;
                 if (localBackend) {
                     requireLocal();
@@ -541,12 +543,13 @@ public class LLMClientService {
     }
 
     /**
-     * Per-round user message: the task plus the bounded action history. Keeping
-     * this short matters more than the instructions: it changes every round and
-     * therefore cannot be served from the provider's prompt cache.
+     * Per-round user message: the task plus the bounded action history and
+     * device observations. Keeping this short matters more than the
+     * instructions: it changes every round and therefore cannot be served from
+     * the provider's prompt cache.
      */
     private String buildUserPrompt(String task, int imageWidth, int imageHeight,
-            List<String> recentActions) {
+            List<String> recentActions, List<String> observations) {
         StringBuilder p = new StringBuilder();
         p.append("Screenshot: ").append(imageWidth).append("x").append(imageHeight)
                 .append(" px. Task: \"").append(task).append("\"\n");
@@ -556,6 +559,12 @@ public class LLMClientService {
                 p.append(i + 1).append(". ").append(recentActions.get(i)).append('\n');
             }
             p.append("Do not repeat an action that did not help.\n");
+        }
+        if (observations != null && !observations.isEmpty()) {
+            p.append("Device observations:\n");
+            for (String observation : observations) {
+                p.append("- ").append(observation).append('\n');
+            }
         }
         p.append("Next action JSON:");
         return p.toString();
@@ -1076,6 +1085,52 @@ public class LLMClientService {
                 case "quick_settings":
                 case "open_quick_settings": {
                     action = InputInjectionService.InputAction.expandQuickSettings();
+                    break;
+                }
+
+                case "open_app":
+                case "launch_app":
+                case "launch":
+                case "open": {
+                    String app = json.optString("app", "").trim();
+                    if (app.isEmpty()) {
+                        app = json.optString("package", "").trim();
+                    }
+                    if (app.isEmpty()) {
+                        app = json.optString("name", "").trim();
+                    }
+                    if (app.isEmpty()) {
+                        Log.w(TAG, "open_app without an app name, ignoring");
+                        return LLMDecision.none(response);
+                    }
+                    action = InputInjectionService.InputAction.openApp(
+                            app, json.optString("uri", "").trim());
+                    break;
+                }
+
+                case "open_shortcut":
+                case "shortcut": {
+                    String app = json.optString("app", "").trim();
+                    if (app.isEmpty()) {
+                        app = json.optString("package", "").trim();
+                    }
+                    String shortcut = json.optString("shortcut", "").trim();
+                    if (shortcut.isEmpty()) {
+                        shortcut = json.optString("id", "").trim();
+                    }
+                    if (app.isEmpty() || shortcut.isEmpty()) {
+                        Log.w(TAG, "open_shortcut without app/shortcut, ignoring");
+                        return LLMDecision.none(response);
+                    }
+                    action = InputInjectionService.InputAction.openShortcut(app, shortcut);
+                    break;
+                }
+
+                case "list_apps":
+                case "list_app":
+                case "apps": {
+                    action = InputInjectionService.InputAction.listApps(
+                            json.optString("query", "").trim());
                     break;
                 }
 
