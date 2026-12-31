@@ -241,6 +241,8 @@ public class InputInjectionService {
         long steps = Math.max(1, durationMs / 50);
         float dx = (endX - startX) / steps;
         float dy = (endY - startY) / steps;
+        float curX = startX;
+        float curY = startY;
 
         injectMotionEvent(MotionEvent.ACTION_DOWN, startX, startY, downTime);
         boolean aborted = false;
@@ -249,15 +251,15 @@ public class InputInjectionService {
                 aborted = true;
                 break;
             }
-            injectMotionEvent(MotionEvent.ACTION_MOVE, startX + dx * i, startY + dy * i,
-                    downTime);
+            curX = startX + dx * i;
+            curY = startY + dy * i;
+            injectMotionEvent(MotionEvent.ACTION_MOVE, curX, curY, downTime);
         }
-        injectMotionEvent(MotionEvent.ACTION_UP, aborted ? mLastTouchX : endX,
-                aborted ? mLastTouchY : endY, downTime);
-        float lastX = aborted ? startX + dx * Math.max(0, steps - 1) : endX;
-        float lastY = aborted ? startY + dy * Math.max(0, steps - 1) : endY;
-        mLastTouchX = lastX;
-        mLastTouchY = lastY;
+        float releaseX = aborted ? curX : endX;
+        float releaseY = aborted ? curY : endY;
+        injectMotionEvent(MotionEvent.ACTION_UP, releaseX, releaseY, downTime);
+        mLastTouchX = releaseX;
+        mLastTouchY = releaseY;
         mLastTouchTime = downTime;
         return !aborted;
     }
@@ -277,6 +279,8 @@ public class InputInjectionService {
         long steps = Math.max(2, moveMs / 40);
         float dx = (endX - startX) / steps;
         float dy = (endY - startY) / steps;
+        float curX = startX;
+        float curY = startY;
         injectMotionEvent(MotionEvent.ACTION_DOWN, startX, startY, downTime);
         boolean aborted = false;
         for (int i = 1; i <= steps; i++) {
@@ -284,19 +288,20 @@ public class InputInjectionService {
                 aborted = true;
                 break;
             }
-            injectMotionEvent(MotionEvent.ACTION_MOVE, startX + dx * i, startY + dy * i,
-                    downTime);
+            curX = startX + dx * i;
+            curY = startY + dy * i;
+            injectMotionEvent(MotionEvent.ACTION_MOVE, curX, curY, downTime);
         }
-        if (!aborted) {
+        if (!aborted && sleepCancellable(350)) {
             // Keep it pressed at the destination so the game keeps running /
             // keeps the drag selected, then release.
-            sleepCancellable(350);
+            aborted = true;
         }
-        injectMotionEvent(MotionEvent.ACTION_UP,
-                aborted ? startX + dx * Math.max(1, steps - 1) : endX,
-                aborted ? startY + dy * Math.max(1, steps - 1) : endY, downTime);
-        mLastTouchX = aborted ? startX + dx * Math.max(1, steps - 1) : endX;
-        mLastTouchY = aborted ? startY + dy * Math.max(1, steps - 1) : endY;
+        float releaseX = aborted ? curX : endX;
+        float releaseY = aborted ? curY : endY;
+        injectMotionEvent(MotionEvent.ACTION_UP, releaseX, releaseY, downTime);
+        mLastTouchX = releaseX;
+        mLastTouchY = releaseY;
         mLastTouchTime = downTime;
         return !aborted;
     }
@@ -317,7 +322,9 @@ public class InputInjectionService {
     public void doubleTap(float x, float y) {
         Log.i(TAG, "Double tapping at (" + x + ", " + y + ")");
         tap(x, y);
-        sleepCancellable(120);
+        if (sleepCancellable(120) || mAborted) {
+            return;
+        }
         tap(x, y);
     }
 

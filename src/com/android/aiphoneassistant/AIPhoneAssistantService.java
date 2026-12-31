@@ -93,7 +93,7 @@ public class AIPhoneAssistantService extends Service {
     private static final int RESULT_NOTIFICATION_ID = 1002;
 
     // How long to leave the "acting" overlay up after injecting an action
-    private static final long ACT_HIDE_DELAY_MS = 400;
+    private static final long ACT_HIDE_DELAY_MS = 220;
     // Keep the interrupt bar non-touchable this long after the last injected
     // event, so the injection has been dispatched before touches are captured
     // by the bar again.
@@ -458,7 +458,12 @@ public class AIPhoneAssistantService extends Service {
                 mAnalyzing.set(false);
             }
 
-            mCaptureHandler.postDelayed(this, Math.max(intervalMs, 100));
+            long nextDelayMs = Math.max(intervalMs, 100);
+            if (!mPaused.get() && !mInterrupted
+                    && mFrameDetector != null && mFrameDetector.isAwaitingSettle()) {
+                nextDelayMs = Math.min(nextDelayMs, 150);
+            }
+            mCaptureHandler.postDelayed(this, nextDelayMs);
         }
     };
 
@@ -673,6 +678,10 @@ public class AIPhoneAssistantService extends Service {
                 Log.w(TAG, "open_uri without a uri");
                 observation = "open_uri failed: no uri provided.";
                 desc = "open_uri failed: no uri";
+            } else if (!AppCatalog.isSafeUriScheme(uri)) {
+                Log.w(TAG, "open_uri blocked unsafe scheme: " + shorten(uri));
+                observation = "open_uri blocked: unsafe URI scheme in " + shorten(uri);
+                desc = "open_uri blocked: " + shorten(uri);
             } else {
                 try {
                     Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(uri));

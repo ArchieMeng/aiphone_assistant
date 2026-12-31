@@ -53,15 +53,18 @@ public class FrameChangeDetector {
     // Mean-absolute-difference thresholds, expressed as a percentage of the 0..255 range.
     private static final double STABLE_NOISE_FLOOR = 0.8;   // vs previous frame => "stable"
     private static final double SIGNIFICANT_CHANGE = 3.0;   // vs last analyzed => escalate
-    // 5 consecutive stable frames (~2.5s at the 500ms interval): system window
-    // animations run 0.4-1s, and 3 frames was short enough that escalations
-    // fired on still-transitioning frames (the injected action then landed on
-    // a screen that was mid-animation and did nothing).
-    private static final int STABLE_FRAMES_REQUIRED = 5;    // consecutive stable frames => "settled"
+    // Smaller change floor after an injected action so typing/checkbox toggles
+    // escalate promptly instead of waiting for the 20s stale watchdog.
+    private static final double POST_ACTION_CHANGE_FLOOR = 0.6;
+    // Two consecutive stable frames (polled every 150ms post-action) avoids
+    // wasting seconds after transitions settle.
+    private static final int STABLE_FRAMES_REQUIRED = 2;    // consecutive stable frames => "settled"
 
-    // Cooldowns.
-    private static final long MIN_ANALYSIS_INTERVAL_MS = 1500;  // min gap between LLM calls
-    private static final long POST_ACTION_COOLDOWN_MS = 1200;   // suppress right after an action
+    // Cooldowns and fast-settle windows.
+    private static final long MIN_ANALYSIS_INTERVAL_MS = 600;   // min gap between LLM calls
+    private static final long POST_ACTION_COOLDOWN_MS = 300;    // suppress right after an action
+    private static final long POST_ACTION_FALLBACK_MS = 1800;   // re-analyze settled unchanged screen
+    private static final long AWAIT_SETTLE_WINDOW_MS = 4000;    // max fast-poll duration post-action
 
     private int[] mPrevThumb;
     private int[] mLastAnalyzedThumb;
@@ -69,6 +72,7 @@ public class FrameChangeDetector {
     private long mLastAnalysisTimeMs = 0;
     private long mLastActionTimeMs = Long.MIN_VALUE / 2;  // effectively "-infinity"
     private boolean mBootstrapped = false;
+    private boolean mPendingPostAction = false;
 
     /**
      * Decide whether the given frame should be analyzed by the LLM.
@@ -81,15 +85,21 @@ public class FrameChangeDetector {
         if (frame == null) {
             return false;
         }
+        return shouldAnalyzeThumb(toThumbnail(frame), System.currentTimeMillis());
+    }
 
-        long now = System.currentTimeMillis();
-
-        // Post-action cooldown: let the UI transition settle first.
-        if (now - mLastActionTimeMs < POST_ACTION_COOLDOWN_MS) {
+    /**
+     * Core thumbnail decision logic separated for deterministic JVM unit tests.
+     */
+    boolean shouldAnalyzeThumb(int[] thumb, long now) {
+        if (thumb == null || thumb.length == 0) {
             return false;
         }
 
-        int[] thumb = toThumbnail(frame);
+        // Post-action cooldown: let the UI transition start settling first.
+        if (now - mLastActionTimeMs < POST_ACTION_COOLDOWN_MS) {
+            return false;
+        }
 
         // Bootstrap: analyze the first usable frame so we have a baseline.
         if (!mBootstrapped) {
@@ -98,6 +108,7 @@ public class FrameChangeDetector {
             mLastAnalyzedThumb = thumb;
             mConsecutiveStable = STABLE_FRAMES_REQUIRED;
             mLastAnalysisTimeMs = now;
+            mPendingPostAction = false;
             return true;
         }
 
@@ -119,13 +130,19 @@ public class FrameChangeDetector {
             return false;
         }
 
-        // Escalate only on a meaningful change versus the last analyzed state.
+        // Escalate on significant change, or after an injected action once a
+        // small UI delta settles (or the post-action fallback window elapses).
         double diffVsBaseline = meanAbsDiffPercent(thumb, mLastAnalyzedThumb);
-        if (diffVsBaseline > SIGNIFICANT_CHANGE) {
+        boolean postActionReady = mPendingPostAction
+                && (diffVsBaseline > POST_ACTION_CHANGE_FLOOR
+                        || (now - mLastActionTimeMs) >= POST_ACTION_FALLBACK_MS);
+        if (diffVsBaseline > SIGNIFICANT_CHANGE || postActionReady) {
             mLastAnalyzedThumb = thumb;
             mLastAnalysisTimeMs = now;
+            mPendingPostAction = false;
             if (DEBUG) {
-                Log.d(TAG, "Escalating to LLM; change=" + String.format("%.2f", diffVsBaseline) + "%");
+                Log.d(TAG, "Escalating to LLM; change=" + String.format("%.2f", diffVsBaseline)
+                        + "% postAction=" + postActionReady);
             }
             return true;
         }
@@ -137,8 +154,22 @@ public class FrameChangeDetector {
      * cooldown and forces the screen to re-settle before the next escalation.
      */
     public void notifyActionInjected() {
-        mLastActionTimeMs = System.currentTimeMillis();
+        notifyActionInjectedAt(System.currentTimeMillis());
+    }
+
+    void notifyActionInjectedAt(long now) {
+        mLastActionTimeMs = now;
         mConsecutiveStable = 0;
+        mPendingPostAction = true;
+    }
+
+    /** True while waiting for the screen to settle shortly after an injected action. */
+    public boolean isAwaitingSettle() {
+        return isAwaitingSettleAt(System.currentTimeMillis());
+    }
+
+    boolean isAwaitingSettleAt(long now) {
+        return mPendingPostAction && (now - mLastActionTimeMs) < AWAIT_SETTLE_WINDOW_MS;
     }
 
     /**
@@ -151,6 +182,7 @@ public class FrameChangeDetector {
         mPrevThumb = null;
         mLastAnalyzedThumb = null;
         mConsecutiveStable = 0;
+        mPendingPostAction = false;
     }
 
     /**
@@ -169,6 +201,7 @@ public class FrameChangeDetector {
         mLastAnalyzedThumb = thumb;
         mConsecutiveStable = STABLE_FRAMES_REQUIRED;
         mLastAnalysisTimeMs = System.currentTimeMillis();
+        mPendingPostAction = false;
         if (DEBUG) {
             Log.d(TAG, "Forcing analysis (stale-task watchdog)");
         }

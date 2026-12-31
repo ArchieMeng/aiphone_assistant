@@ -470,17 +470,18 @@ public final class AppCatalog {
 
     private static AppCatalog build(Context context) {
         PackageManager pm = context.getPackageManager();
-        // Only activities are needed: the per-component IntentFilters the
-        // platform refuses to expose were replaced by scheme probes, and
-        // services/receivers/meta-data would just make the parcel bigger.
-        int flags = PackageManager.GET_ACTIVITIES;
+        // No component flags are needed: pi.activities is unused here (entry
+        // points and deep links come from getLaunchIntentForPackage and scheme
+        // probes). Fetching every app's activities wastes Binder bandwidth; use
+        // pm.getPackageInfo(pkg, GET_ACTIVITIES) on demand for a single app.
+        int flags = 0;
 
         List<PackageInfo> packages;
         try {
             packages = pm.getInstalledPackages(flags);
         } catch (Exception e) {
-            Log.w(TAG, "getInstalledPackages(flags) failed, retrying with 0", e);
-            packages = pm.getInstalledPackages(0);
+            Log.w(TAG, "getInstalledPackages(0) failed", e);
+            packages = Collections.emptyList();
         }
 
         List<App> apps = new ArrayList<>(packages.size());
@@ -929,6 +930,41 @@ public final class AppCatalog {
     // Launching
     // ------------------------------------------------------------------
 
+    private static final Set<String> BLOCKED_URI_SCHEMES = Set.of(
+            "file", "content", "intent", "javascript", "data",
+            "tel", "sms", "smsto", "mms", "mmsto",
+            "voicemail", "android-app", "package");
+
+    /**
+     * Validate that a URI uses a syntactically valid, non-privileged scheme.
+     * Blocks schemes that could read local files, trigger calls/SMS, or bypass
+     * intent restrictions via prompt injection.
+     */
+    public static boolean isSafeUriScheme(String uri) {
+        if (uri == null) {
+            return false;
+        }
+        String trimmed = uri.trim();
+        int colon = trimmed.indexOf(':');
+        if (colon <= 0) {
+            return false;
+        }
+        String scheme = trimmed.substring(0, colon).toLowerCase(Locale.ROOT);
+        char first = scheme.charAt(0);
+        if (first < 'a' || first > 'z') {
+            return false;
+        }
+        for (int i = 1; i < scheme.length(); i++) {
+            char c = scheme.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                    || c == '+' || c == '-' || c == '.';
+            if (!ok) {
+                return false;
+            }
+        }
+        return !BLOCKED_URI_SCHEMES.contains(scheme);
+    }
+
     /**
      * Build a launch intent for {@code app}, optionally for a specific URI.
      *
@@ -939,6 +975,10 @@ public final class AppCatalog {
         PackageManager pm = context.getPackageManager();
         if (uri != null && !uri.trim().isEmpty()) {
             String trimmed = uri.trim();
+            if (!isSafeUriScheme(trimmed)) {
+                Log.w(TAG, "Refusing unsafe URI scheme for " + app.pkg + ": " + trimmed);
+                return null;
+            }
             try {
                 Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(trimmed));
                 view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

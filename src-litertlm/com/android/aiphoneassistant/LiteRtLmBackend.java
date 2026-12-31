@@ -200,7 +200,8 @@ class LiteRtLmBackend implements LocalInference {
     }
 
     private Engine ensureEngine(String modelPath, String accel) throws IOException {
-        String key = modelPath + "|" + accel;
+        String npuDir = ACCEL_NPU.equals(accel) ? LLMClientService.localNpuLibDir(mContext) : "";
+        String key = modelPath + "|" + accel + "|" + npuDir;
         if (mEngine != null && key.equals(mEngineKey)) {
             return mEngine;
         }
@@ -217,7 +218,6 @@ class LiteRtLmBackend implements LocalInference {
         // CPU instead of failing the whole turn.
         if (ACCEL_NPU.equals(accel)) {
             try {
-                String npuDir = LLMClientService.localNpuLibDir(mContext);
                 Log.i(TAG, "NPU backend: loading dispatch/QNN libraries from " + npuDir);
                 Backend npu = new Backend.NPU(npuDir);
                 mEngine = createEngine(modelPath, npu, npu);

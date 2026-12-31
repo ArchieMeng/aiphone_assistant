@@ -891,19 +891,76 @@ public class LLMClientService {
      * coordinates. Malformed replies or actions with missing required fields
      * yield {@code none} — never a guessed default tap.
      */
+    /**
+     * Extract the decision JSON object from a model reply using a string- and
+     * escape-aware balanced brace scan. Prefers the last valid top-level object
+     * containing {@code "action"} or {@code "steps"} so earlier JSON examples
+     * inside reasoning prose do not break parsing.
+     */
+    static JSONObject extractDecisionJson(String response) {
+        if (response == null) {
+            return null;
+        }
+        JSONObject lastValid = null;
+        JSONObject lastDecision = null;
+        int depth = 0;
+        int start = -1;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = 0; i < response.length(); i++) {
+            char c = response.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                if (depth > 0) {
+                    inString = true;
+                }
+                continue;
+            }
+            if (c == '{') {
+                if (depth == 0) {
+                    start = i;
+                }
+                depth++;
+            } else if (c == '}' && depth > 0) {
+                depth--;
+                if (depth == 0 && start >= 0) {
+                    String candidate = response.substring(start, i + 1);
+                    start = -1;
+                    try {
+                        JSONObject obj = new JSONObject(candidate);
+                        lastValid = obj;
+                        if (obj.has("action") || obj.has("steps")) {
+                            lastDecision = obj;
+                        }
+                    } catch (JSONException ignored) {
+                        // Not a valid JSON object; continue scanning.
+                    }
+                }
+            }
+        }
+        return lastDecision != null ? lastDecision : lastValid;
+    }
+
     private LLMDecision parseDecision(String response, int screenW,
             int screenH, int imageW, int imageH) {
         if (response == null) {
             return LLMDecision.none(null);
         }
         try {
-            int jsonStart = response.indexOf('{');
-            int jsonEnd = response.lastIndexOf('}');
-            if (jsonStart < 0 || jsonEnd <= jsonStart) {
+            JSONObject json = extractDecisionJson(response);
+            if (json == null) {
                 Log.w(TAG, "No JSON found in response: " + shorten(response, 200));
                 return LLMDecision.none(response);
             }
-            JSONObject json = new JSONObject(response.substring(jsonStart, jsonEnd + 1));
             String actionType = json.optString("action", "").trim().toLowerCase();
 
             // The model saw the downscaled image; map coordinates back to the

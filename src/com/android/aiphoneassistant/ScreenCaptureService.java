@@ -31,7 +31,7 @@ import java.lang.reflect.Method;
 /**
  * Screen capture via the platform's WindowManager capture API.
  *
- * <p>The capture classes moved between Android releases: Android 13..16 expose
+ * <p>The capture classes moved between Android releases: Android 14..16 expose
  * {@code android.window.ScreenCapture}, while Android 17 (cp2a) replaced it
  * with {@code android.window.ScreenCaptureInternal}. Referencing either class
  * directly makes the app compile only against one Android version (and the old
@@ -40,7 +40,7 @@ import java.lang.reflect.Method;
  *
  * <ul>
  *   <li>try {@code android.window.ScreenCaptureInternal} first (Android 17+),</li>
- *   <li>fall back to {@code android.window.ScreenCapture} (Android 13..16).</li>
+ *   <li>fall back to {@code android.window.ScreenCapture} (Android 14..16).</li>
  * </ul>
  *
  * <p>The rest of the pipeline is version independent: a synchronous listener
@@ -114,6 +114,15 @@ public class ScreenCaptureService {
                 return captured;
             }
             Log.w(TAG, "WindowManager capture returned no frame");
+            return null;
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof SecurityException) {
+                Log.e(TAG, "Not allowed to capture display - check READ_FRAME_BUFFER grant",
+                        cause);
+            } else {
+                Log.e(TAG, "Error capturing frame", cause != null ? cause : e);
+            }
             return null;
         } catch (SecurityException e) {
             Log.e(TAG, "Not allowed to capture display - check READ_FRAME_BUFFER grant", e);

@@ -37,6 +37,7 @@
 - `litertlm-android:0.21.0` 的 `liblitertlm_jni.so` 已拆分架构，`DT_NEEDED` 显式动态链接 `libLiteRt.so`，因此需配套拉取 `litert-ynnpack:2.5.0`（`libLiteRt.so`）与 `litert-gpu:2.5.0`（`libLiteRtClGlAccelerator.so`）。
 - `litert-npu-runtime-qualcomm:2.5.0` AAR 同时包含 `libLiteRtDispatch_Qualcomm.so` 与 `libLiteRtCompilerPlugin_Qualcomm.so`，导出新版版本化 C ABI 符号 `LiteRtDispatchQueryInterface@@VERS_1.0` / `LiteRtCompilerPluginQueryInterface@@VERS_1.0`，与 `libLiteRt.so (2.5.0)` 精确匹配。
 - 注意：LiteRT 2.5.0 对高通 QNN/QAIRT 驱动版本要求较高（实测社区使用 QAIRT 2.50+ / 2.52+；旧机型若驱动过旧会自动回退 GPU/CPU）。
+- 工具链要求：`litertlm-android:0.21.0` 使用 **Java 25 字节码（class version 69）**，`WITH_LITERTLM=1` 构建需 **JDK 25+** 与 Android SDK **`build-tools >= 37.0.0`**（纯远端版仍兼容 JDK 17+/21+ 与 `build-tools >= 35`）。
 
 涉及文件：
 1. `tools/fetch-litertlm.sh`：升级 `litertlm-android` 至 `0.21.0`，新增 `litert-ynnpack:2.5.0`、`litert-gpu:2.5.0`（全量 SHA-256 校验），生成的 `libs/litertlm/Android.bp` 映射稳定模块名 `aiphone-litertlm-jni`、`aiphone-litert-core`、`aiphone-litert-gpu`。

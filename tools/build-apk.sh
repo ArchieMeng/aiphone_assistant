@@ -2,8 +2,8 @@
 # AI Phone Assistant - standalone APK build (no AOSP/LineageOS tree needed).
 #
 # Builds a platform-signed AIPhoneAssistant.apk from this repo using only:
-#   - JDK 17+ (JDK 21+ with WITH_LITERTLM=1: LiteRT-LM ships Java 21 bytecode)
-#   - Android SDK build-tools >= 35 (aapt2, d8, zipalign, apksigner)
+#   - JDK 17+ (JDK 25+ and build-tools >= 37 with WITH_LITERTLM=1: LiteRT-LM 0.21.0 ships Java 25 bytecode)
+#   - Android SDK build-tools >= 35 (>= 37 for WITH_LITERTLM=1) (aapt2, d8, zipalign, apksigner)
 #   - a pinned framework jar WITH hidden APIs (downloaded, sha256-checked)
 #   - the public AOSP *test* platform key (downloaded, sha256-checked)
 #   - optionally, the LiteRT-LM on-device LLM runtime + Kotlin/gson jars
@@ -43,6 +43,7 @@ PEM_SHA256="9837de028f460c35cc8d3fa45f14eecce30f6fbfe4b93d399aef1acb80c20d14"
 
 VERSION_CODE="${VERSION_CODE:-35}"
 VERSION_NAME="${VERSION_NAME:-15}"
+JAVAC_EXPLICIT="${JAVAC+1}"
 JAVAC="${JAVAC:-javac}"
 WITH_LITERTLM="${WITH_LITERTLM:-0}"
 
@@ -78,8 +79,15 @@ LIB_JARS=()
 LITERTLM="$ROOT/libs/litertlm"
 if [ "$WITH_LITERTLM" = 1 ]; then
     JAVAC_MAJOR="$("$JAVAC" -version 2>&1 | sed -E 's/^javac ([0-9]+).*/\1/')"
-    if [ "${JAVAC_MAJOR:-0}" -lt 21 ] 2>/dev/null; then
-        echo "WITH_LITERTLM=1 needs JDK 21+ (LiteRT-LM is Java 21 bytecode); found: $("$JAVAC" -version 2>&1)" >&2
+    if [ "${JAVAC_MAJOR:-0}" -lt 25 ] 2>/dev/null && [ -z "$JAVAC_EXPLICIT" ] \
+            && [ -x /usr/lib/jvm/java-25-openjdk-amd64/bin/javac ]; then
+        export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64
+        export PATH="$JAVA_HOME/bin:$PATH"
+        JAVAC="$JAVA_HOME/bin/javac"
+        JAVAC_MAJOR="$("$JAVAC" -version 2>&1 | sed -E 's/^javac ([0-9]+).*/\1/')"
+    fi
+    if [ "${JAVAC_MAJOR:-0}" -lt 25 ] 2>/dev/null; then
+        echo "WITH_LITERTLM=1 needs JDK 25+ (LiteRT-LM 0.21.0 ships Java 25 bytecode, class version 69) and Android SDK build-tools >= 37; found: $("$JAVAC" -version 2>&1)" >&2
         exit 1
     fi
     "$ROOT/tools/fetch-litertlm.sh"
@@ -133,8 +141,10 @@ find "$WORK/classes" -name '*.class' > "$WORK/classlist.txt"
 cp "$WORK/full-res.apk" "$WORK/final.apk"
 zip -q -j "$WORK/final.apk" "$WORK"/dex/classes*.dex
 if [ "$WITH_LITERTLM" = 1 ]; then
-    cp "$LITERTLM/arm64-v8a/liblitertlm_jni.so" "$WORK/lib/arm64-v8a/"
-    (cd "$WORK" && zip -q -0 final.apk lib/arm64-v8a/liblitertlm_jni.so)
+    for so in liblitertlm_jni.so libLiteRt.so libLiteRtClGlAccelerator.so; do
+        cp "$LITERTLM/arm64-v8a/$so" "$WORK/lib/arm64-v8a/$so"
+        (cd "$WORK" && zip -q -0 final.apk "lib/arm64-v8a/$so")
+    done
 fi
 # -P 16: 16 KB page alignment (build-tools >= 35); older zipalign: 4 KB (-p).
 if "$ZIPALIGN" 2>&1 | grep -q -- '-P <pagesize'; then ALIGN_SO=(-P 16); else ALIGN_SO=(-p); fi

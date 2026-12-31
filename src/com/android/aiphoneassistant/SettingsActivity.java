@@ -157,6 +157,13 @@ public class SettingsActivity extends Activity {
                                     + "APK). Otherwise a readable dir containing "
                                     + "libLiteRtDispatch_Qualcomm.so + libQnn* + the HTP skel.")));
             addSpacer(layout);
+
+            // Strong rounds can use a different transport than fast rounds, e.g.
+            // fast = on-device and strong = online.
+            mStrongBackendText = createConfigRow(layout, "Strong Backend",
+                    strongBackendDisplayValue());
+            layout.addView(createButton("Change Strong Backend", () -> editStrongBackend()));
+            addSpacer(layout);
         }
 
         // Provider preset: one tap fills endpoint + model for a known service
@@ -208,13 +215,6 @@ public class SettingsActivity extends Activity {
                 strongThinkingDisplayValue());
         layout.addView(createButton("Toggle Strong Model Thinking",
                 this::toggleStrongThinking));
-        addSpacer(layout);
-
-        // Strong rounds can use a different transport than fast rounds, e.g.
-        // fast = on-device and strong = online.
-        mStrongBackendText = createConfigRow(layout, "Strong Backend",
-                strongBackendDisplayValue());
-        layout.addView(createButton("Change Strong Backend", () -> editStrongBackend()));
         addSpacer(layout);
 
         // API key
@@ -325,6 +325,7 @@ public class SettingsActivity extends Activity {
         new Thread(() -> {
             String message;
             try {
+                AppCatalog.invalidate();
                 AppCatalog catalog = AppCatalog.get(getApplicationContext());
                 java.io.File out = new java.io.File(getFilesDir(), "app-catalog.json");
                 try (java.io.FileWriter writer = new java.io.FileWriter(out)) {
@@ -617,6 +618,9 @@ public class SettingsActivity extends Activity {
 
     private void updateDisplay() {
         mTaskText.setText(taskDisplayValue());
+        if (mProviderText != null) {
+            mProviderText.setText(providerDisplayValue());
+        }
         if (mStrongBackendText != null) {
             mStrongBackendText.setText(strongBackendDisplayValue());
         }

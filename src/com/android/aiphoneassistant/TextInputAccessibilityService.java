@@ -51,15 +51,28 @@ public class TextInputAccessibilityService extends AccessibilityService {
      */
     public static void ensureEnabled(android.content.Context context) {
         try {
-            String component = new android.content.ComponentName(context,
-                    TextInputAccessibilityService.class).flattenToString();
+            android.content.ComponentName target = new android.content.ComponentName(context,
+                    TextInputAccessibilityService.class);
+            String component = target.flattenToString();
             android.content.ContentResolver cr = context.getContentResolver();
             String current = Settings.Secure.getString(cr,
                     Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
             if (current == null) {
                 current = "";
             }
-            if (!current.contains(component)) {
+            boolean alreadyEnabled = false;
+            for (String entry : current.split(":")) {
+                if (entry == null || entry.isEmpty()) {
+                    continue;
+                }
+                android.content.ComponentName existing =
+                        android.content.ComponentName.unflattenFromString(entry);
+                if (target.equals(existing)) {
+                    alreadyEnabled = true;
+                    break;
+                }
+            }
+            if (!alreadyEnabled) {
                 String updated = current.isEmpty() ? component : current + ":" + component;
                 Settings.Secure.putString(cr,
                         Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, updated);
@@ -131,7 +144,9 @@ public class TextInputAccessibilityService extends AccessibilityService {
             focused.recycle();
         }
         AccessibilityNodeInfo editable = findEditable(root);
-        root.recycle();
+        if (editable != root) {
+            root.recycle();
+        }
         return editable;
     }
 
