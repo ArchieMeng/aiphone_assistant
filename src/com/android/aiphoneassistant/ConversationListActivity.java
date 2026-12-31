@@ -18,6 +18,7 @@ package com.android.aiphoneassistant;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -26,11 +27,14 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.ImageButton;
+import android.widget.ScrollView;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -77,6 +81,10 @@ public class ConversationListActivity extends Activity {
     private List<Row> mRows;
 
     private BroadcastReceiver mStateReceiver;
+    // Pre-flight intent check / confirm dialog bookkeeping (main thread only).
+    private Handler mIntentHandler;
+    private Runnable mIntentFallback;
+    private AlertDialog mTaskConfirmDialog;
 
     /** One flat entry of the list: either a conversation or a group header. */
     private static class Row {
@@ -96,6 +104,7 @@ public class ConversationListActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
+        mIntentHandler = new Handler(Looper.getMainLooper());
         mStore = new ChatStore(this);
         setContentView(R.layout.activity_conversations);
 
@@ -153,6 +162,21 @@ public class ConversationListActivity extends Activity {
             unregisterReceiver(mStateReceiver);
             mStateReceiver = null;
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mIntentHandler != null && mIntentFallback != null) {
+            mIntentHandler.removeCallbacks(mIntentFallback);
+            mIntentFallback = null;
+        }
+        if (mTaskConfirmDialog != null) {
+            if (mTaskConfirmDialog.isShowing()) {
+                mTaskConfirmDialog.dismiss();
+            }
+            mTaskConfirmDialog = null;
+        }
+        super.onDestroy();
     }
 
     private void registerStateReceiver() {
@@ -323,7 +347,7 @@ public class ConversationListActivity extends Activity {
                 mChipsRow.getChildCount() == 0 || isExecuting() ? View.GONE : View.VISIBLE);
     }
 
-    /** Compose a new task: creates a new conversation and activates it. */
+    /** Compose a new task: confirm the AI's guess + user notes, then activate it. */
     private void sendTask(String text) {
         String task = text != null ? text.trim() : "";
         if (task.isEmpty()) {
@@ -333,7 +357,152 @@ public class ConversationListActivity extends Activity {
             Toast.makeText(this, R.string.chat_input_disabled, Toast.LENGTH_SHORT).show();
             return;
         }
+        // Ignore a second tap while the pre-flight intent check is in flight
+        // (or its confirmation dialog is still up).
+        if (mIntentFallback != null
+                || (mTaskConfirmDialog != null && mTaskConfirmDialog.isShowing())) {
+            return;
+        }
+        checkIntentAndStart(task);
+    }
 
+    /**
+     * Ask the fast model (in the background) whether the task is clear enough
+     * to start. Clear goals start immediately; only genuinely ambiguous ones
+     * open the confirmation dialog. A backend error/timeout also starts
+     * immediately: a hiccup must not block the user.
+     */
+    private void checkIntentAndStart(String task) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        final boolean[] decided = {false};
+        final Runnable fallback = () -> {
+            if (!decided[0]) {
+                decided[0] = true;
+                mIntentFallback = null;
+                if (!isFinishing() && !isDestroyed()) {
+                    startTask(task);
+                }
+            }
+        };
+        mIntentFallback = fallback;
+        mIntentHandler.postDelayed(fallback, 6000);
+        LLMClientService llm = new LLMClientService(this);
+        llm.requestIntent(task, (needsConfirmation, question, plan) -> {
+            // The request finished: this instance is no longer needed.
+            llm.release();
+            String q = question == null ? "" : question.trim();
+            String p = plan == null ? "" : plan.trim();
+            if (decided[0] || isFinishing() || isDestroyed()) {
+                return;
+            }
+            decided[0] = true;
+            mIntentFallback = null;
+            mIntentHandler.removeCallbacks(fallback);
+            if (needsConfirmation && (!q.isEmpty() || !p.isEmpty())) {
+                showTaskConfirmDialog(task, q, p);
+            } else {
+                startTask(task);
+            }
+        });
+    }
+
+    /**
+     * Pre-flight dialog for ambiguous tasks: shows the model's question and
+     * guessed plan plus an editable notes field (pre-filled with the previous
+     * notes). Confirming stores the notes as {@code task_hint}, which every
+     * later prompt includes, then starts the task. Cancelling starts nothing.
+     */
+    private void showTaskConfirmDialog(String task, String question, String plan) {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        final SharedPreferences prefs = LLMClientService.getPrefs(this);
+        final LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (16 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad, pad, pad / 2);
+
+        final TextView planView = new TextView(this);
+        planView.setTextSize(15);
+        final String initialPlan = question == null || question.trim().isEmpty()
+                ? (plan == null || plan.trim().isEmpty() ? "" : plan.trim())
+                : getString(R.string.task_confirm_question_plan_format,
+                        question.trim(), plan == null ? "" : plan.trim());
+        planView.setText(initialPlan.isEmpty()
+                ? getString(R.string.task_confirm_plan_loading) : initialPlan);
+        box.addView(planView);
+
+        final EditText hintInput = new EditText(this);
+        hintInput.setHint(R.string.task_confirm_hint_hint);
+        hintInput.setText(prefs.getString(LLMClientService.KEY_TASK_HINT, ""));
+        hintInput.setMinLines(2);
+        hintInput.setGravity(android.view.Gravity.TOP);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = pad;
+        box.addView(hintInput, lp);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(getString(R.string.task_confirm_title_format, shorten(task, 40)))
+                .setView(scroll)
+                .setPositiveButton(R.string.task_confirm_start, null)
+                .setNegativeButton(R.string.action_cancel, null)
+                .create();
+        mTaskConfirmDialog = dialog;
+        dialog.show();
+
+        // Defensive fallback: checkIntentAndStart only opens this dialog once it
+        // already has a question or plan, so the loading/requestPlan path is not
+        // reached from the normal flow. It is kept so a future caller can open
+        // the dialog without a plan and still get one.
+        if (initialPlan.isEmpty()) {
+            final Runnable fallback = () -> {
+                if (dialog.isShowing() && planView.getText().toString()
+                        .equals(getString(R.string.task_confirm_plan_loading))) {
+                    planView.setText(getString(R.string.task_confirm_plan_fallback_format, task));
+                }
+            };
+            mIntentHandler.postDelayed(fallback, 8000);
+
+            final LLMClientService llm = new LLMClientService(this);
+            llm.requestPlan(task, new LLMClientService.PlanCallback() {
+                @Override
+                public void onPlan(String generatedPlan) {
+                    llm.release();
+                    mIntentHandler.removeCallbacks(fallback);
+                    if (dialog.isShowing()) {
+                        planView.setText(getString(R.string.task_confirm_plan_format,
+                                generatedPlan));
+                    }
+                }
+
+                @Override
+                public void onError(String message) {
+                    llm.release();
+                    mIntentHandler.removeCallbacks(fallback);
+                    if (dialog.isShowing()) {
+                        planView.setText(getString(R.string.task_confirm_plan_fallback_format,
+                                task));
+                    }
+                }
+            });
+        }
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String hint = hintInput.getText().toString().trim();
+            prefs.edit().putString(LLMClientService.KEY_TASK_HINT, hint).apply();
+            dialog.dismiss();
+            startTask(task);
+        });
+    }
+
+    private void startTask(String task) {
         long convId = mStore.createConversation(this, task);
         ChatStore.addRecentTask(this, task);
         // Sending a task implies the assistant is allowed to run (boot, etc.).

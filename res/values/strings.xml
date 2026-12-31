@@ -172,4 +172,21 @@
     <string name="settings_overlay_permission_missing">Display over other apps: not allowed</string>
     <string name="settings_overlay_permission_grant">Grant Overlay Permission</string>
     <string name="toast_overlay_permission_open_failed">Unable to open overlay permission settings</string>
+
+    <!-- Local-only features: task confirm/plan, task notes, ask_user -->
+    <string name="task_confirm_title_format">Confirm task: %1$s</string>
+    <string name="task_confirm_plan_loading">AI is guessing your intent and plan…</string>
+    <string name="task_confirm_plan_format">AI\'s guessed plan:\n%1$s</string>
+    <string name="task_confirm_plan_fallback_format">AI\'s guessed plan:\n1. Open the app relevant to \"%1$s\"\n2. Look at the current screen\n3. Act step by step; I will follow your notes below</string>
+    <string name="task_confirm_hint_hint">Other notes for me (optional): which video/daily tasks, button positions, things to avoid…</string>
+    <string name="task_confirm_start">Start task</string>
+    <string name="task_confirm_question_plan_format">AI wants to confirm: %1$s\n\nAI\'s guessed plan:\n%2$s</string>
+    <string name="ask_user_title">The assistant needs your input</string>
+    <string name="ask_user_task_format">Task: %1$s</string>
+    <string name="ask_user_answer_hint">Your answer (it continues right after you send)</string>
+    <string name="ask_user_send">Answer &amp; continue</string>
+    <string name="ask_user_skip">Skip</string>
+    <string name="notification_waiting_answer">Waiting for your answer…</string>
+    <string name="observation_user_answer_format">User answered the assistant question: %1$s</string>
+    <string name="observation_user_skipped">User skipped the assistant question; continue cautiously without asking again for this step.</string>
 </resources>

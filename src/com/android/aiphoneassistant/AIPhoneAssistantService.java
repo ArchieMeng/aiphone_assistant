@@ -21,8 +21,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.LauncherApps;
 import android.graphics.Bitmap;
@@ -33,6 +35,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
 import android.view.KeyEvent;
@@ -69,6 +72,14 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public class AIPhoneAssistantService extends Service {
     private static final String TAG = "AIPhoneAssistant";
+
+    /** Broadcast sent by {@link AskUserActivity} with the user's answer. */
+    public static final String ACTION_ASK_ANSWER =
+            "com.android.aiphoneassistant.action.ASK_ANSWER";
+    public static final String EXTRA_ANSWER = "answer";
+    /** How long to wait for an answer before continuing without one. */
+    private static final long ASK_TIMEOUT_MS = 180000;
+    private static final int MAX_ASKS_PER_TASK = 3;
 
     public static final String ACTION_ACTIVATE =
             "com.android.aiphoneassistant.action.ACTIVATE";
@@ -142,6 +153,13 @@ public class AIPhoneAssistantService extends Service {
     private final AtomicBoolean mIsRunning = new AtomicBoolean(false);
     private final AtomicBoolean mAnalyzing = new AtomicBoolean(false);
     private final AtomicBoolean mPaused = new AtomicBoolean(false);
+    // ask_user handshake: the capture thread waits on mAskLock until
+    // AskUserActivity broadcasts the answer (or the wait is aborted).
+    private final Object mAskLock = new Object();
+    private String mAskAnswer;
+    private boolean mAskAnswered;
+    private int mAskCount;
+    private BroadcastReceiver mAskReceiver;
     // Set when the user confirms the stop dialog; makes the loop and any
     // in-flight work wind down at the next checkpoint.
     private volatile boolean mInterrupted = false;
@@ -264,6 +282,22 @@ public class AIPhoneAssistantService extends Service {
         mChatStore = new ChatStore(this);
         TextInputAccessibilityService.ensureEnabled(this);
 
+        mAskReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null || !ACTION_ASK_ANSWER.equals(intent.getAction())) {
+                    return;
+                }
+                synchronized (mAskLock) {
+                    mAskAnswer = intent.getStringExtra(EXTRA_ANSWER);
+                    mAskAnswered = true;
+                    mAskLock.notifyAll();
+                }
+            }
+        };
+        registerReceiver(mAskReceiver, new IntentFilter(ACTION_ASK_ANSWER),
+                Context.RECEIVER_NOT_EXPORTED);
+
         createNotificationChannels();
     }
 
@@ -332,9 +366,19 @@ public class AIPhoneAssistantService extends Service {
     @Override
     public void onDestroy() {
         Log.i(TAG, "AI Phone Assistant Service stopping");
+        if (mAskReceiver != null) {
+            try {
+                unregisterReceiver(mAskReceiver);
+            } catch (Exception ignored) {
+                // already unregistered
+            }
+            mAskReceiver = null;
+        }
+        cancelAskDialog();
         sRunning.set(false);
         mIsRunning.set(false);
         mInterrupted = true;
+        wakeAskWaiter();
 
         // If the service is torn down mid-task (user flipped the master
         // switch, system killed us), record the stop in the chat so the UI
@@ -391,6 +435,11 @@ public class AIPhoneAssistantService extends Service {
 
     /** Called on the capture thread: pick up the pending task and activate. */
     private void beginExecution() {
+        mAskCount = 0;
+        synchronized (mAskLock) {
+            mAskAnswered = false;
+            mAskAnswer = null;
+        }
         String task = ChatStore.getTask(this);
         if (task.isEmpty()) {
             Log.i(TAG, "No task configured; deactivating");
@@ -596,6 +645,7 @@ public class AIPhoneAssistantService extends Service {
         mCurrentFrame = screenshot;
         if (mOverlayController != null) {
             mOverlayController.showThinking();
+            mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_THINKING);
         }
         updateFgNotification(getString(R.string.notification_thinking));
 
@@ -719,6 +769,9 @@ public class AIPhoneAssistantService extends Service {
     private void handleDeviceAction(InputInjectionService.InputAction action) {
         String desc;
         String observation;
+        if (mOverlayController != null) {
+            mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_ACTING);
+        }
         if (action.type == InputInjectionService.ActionType.LIST_APPS) {
             AppCatalog catalog = AppCatalog.get(this);
             String query = action.query == null ? "" : action.query.trim();
@@ -872,6 +925,9 @@ public class AIPhoneAssistantService extends Service {
         mForceNextAnalysis = true;
         broadcastState(ChatStore.STATE_EXECUTING);
         updateFgNotification(getString(R.string.notification_acting_format, desc));
+        if (mOverlayController != null) {
+            mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_OBSERVING);
+        }
     }
 
     /** Device observations since the task started, oldest first. */
@@ -931,11 +987,99 @@ public class AIPhoneAssistantService extends Service {
                         Log.w(TAG, "LLM round still stuck; force-recovering loop");
                         endAnalyzeRound();
                         mAnalyzing.set(false);
+                        if (mOverlayController != null) {
+                            mOverlayController.hide();
+                            mOverlayController.setInterruptBarPhase(
+                                    InterruptBarView.PHASE_OBSERVING);
+                        }
                     }
                 }, ANALYZE_TIMEOUT_MS + 15000);
             }
         }
     };
+
+    /** Wake a capture thread blocked in {@link #askUser(String)} (pause/stop). */
+    private void wakeAskWaiter() {
+        synchronized (mAskLock) {
+            mAskLock.notifyAll();
+        }
+    }
+
+    /** Dismiss an open ask-user dialog, if any (safe from any thread). */
+    private void cancelAskDialog() {
+        try {
+            Intent intent = new Intent(AskUserActivity.ACTION_ASK_CANCEL);
+            intent.setPackage(getPackageName());
+            sendBroadcast(intent);
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to broadcast ask-user cancel", e);
+        }
+    }
+
+    /**
+     * Ask the user a question and block the capture thread until an answer
+     * arrives, the wait is aborted (pause/interrupt) or the timeout expires.
+     * Runs on the capture thread on purpose: the frame loop stops while the
+     * dialog is up, so no stale decisions are injected while the user is typing.
+     *
+     * @return the user's answer (may be empty for Skip), or null on timeout/abort
+     */
+    private String askUser(String question) {
+        if (question == null || question.isEmpty() || mInterrupted || !mIsRunning.get()) {
+            return null;
+        }
+        if (mAskCount >= MAX_ASKS_PER_TASK) {
+            Log.w(TAG, "ask_user limit reached for this task; continuing without asking");
+            return null;
+        }
+        mAskCount++;
+        synchronized (mAskLock) {
+            mAskAnswered = false;
+            mAskAnswer = null;
+        }
+        if (mOverlayController != null) {
+            mOverlayController.hide();
+            mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_OBSERVING);
+        }
+        updateFgNotification(getString(R.string.notification_waiting_answer));
+        Log.i(TAG, "ask_user: " + shorten(question));
+        try {
+            Intent intent = new Intent(this, AskUserActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            intent.putExtra(AskUserActivity.EXTRA_QUESTION, question);
+            intent.putExtra(AskUserActivity.EXTRA_TASK, mCurrentTask);
+            startActivity(intent);
+        } catch (Exception e) {
+            Log.w(TAG, "Cannot show ask-user dialog", e);
+            return null;
+        }
+        long deadline = SystemClock.elapsedRealtime() + ASK_TIMEOUT_MS;
+        boolean answered;
+        String answer;
+        synchronized (mAskLock) {
+            while (!mAskAnswered && !mInterrupted && !mPaused.get()) {
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0) {
+                    break;
+                }
+                try {
+                    // Wake at least every 2 s so pause/stop is noticed promptly
+                    // even if a notify was missed.
+                    mAskLock.wait(Math.min(remaining, 2000));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            answered = mAskAnswered;
+            answer = mAskAnswer;
+        }
+        if (!answered) {
+            // Timeout or pause/stop: make sure a still-open dialog goes away.
+            cancelAskDialog();
+        }
+        return answered ? answer : null;
+    }
 
     /** Called on the capture thread with the model's decision. */
     private void handleDecision(LLMClientService.LLMDecision decision) {
@@ -970,6 +1114,34 @@ public class AIPhoneAssistantService extends Service {
                 return;
             }
 
+            if (decision.kind == LLMClientService.LLMDecision.Kind.ASK) {
+                // The model genuinely cannot proceed without the user: block
+                // the capture thread on AskUserActivity (frame loop stops), then
+                // feed the answer (or a skip note) into the next round as an
+                // observation.
+                String question = decision.question == null ? "" : decision.question.trim();
+                String answer = askUser(question);
+                if (mInterrupted || mPaused.get()) {
+                    // Paused/stopped while waiting: drop this stale round rather
+                    // than recording a fake "skipped" observation. A pause does
+                    // not consume the per-task ask budget: the model can ask
+                    // again after the user resumes.
+                    if (!mInterrupted) {
+                        mAskCount = Math.max(0, mAskCount - 1);
+                    }
+                    return;
+                }
+                if (answer != null && !answer.trim().isEmpty()) {
+                    addObservation(getString(R.string.observation_user_answer_format,
+                            answer.trim()));
+                } else {
+                    addObservation(getString(R.string.observation_user_skipped));
+                }
+                mForceNextAnalysis = true;
+                mFrameDetector.notifyActionInjected();
+                return;
+            }
+
             // ACTION
             if (mInterrupted || mPaused.get()) {
                 // Stop/resume was requested while the request was in flight:
@@ -1001,8 +1173,11 @@ public class AIPhoneAssistantService extends Service {
             }
 
             PointF point = decision.action.getPrimaryPoint();
-            if (mOverlayController != null && point != null) {
-                mOverlayController.showActing(point.x, point.y);
+            if (mOverlayController != null) {
+                if (point != null) {
+                    mOverlayController.showActing(point.x, point.y);
+                }
+                mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_ACTING);
             }
             String desc = describeAction(decision.action);
             updateFgNotification(getString(R.string.notification_acting_format, desc));
@@ -1050,6 +1225,7 @@ public class AIPhoneAssistantService extends Service {
             // Let the acting marker finish, then hide and resume capture.
             if (mOverlayController != null && !mPaused.get() && !mInterrupted) {
                 mOverlayController.hideDelayed(ACT_HIDE_DELAY_MS);
+                mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_OBSERVING);
             } else if (mOverlayController != null) {
                 mOverlayController.hide();
             }
@@ -1069,6 +1245,7 @@ public class AIPhoneAssistantService extends Service {
         }
         if (mOverlayController != null) {
             mOverlayController.setInterruptBarTouchable(false);
+            mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_ACTING);
         }
         boolean completed = true;
         for (int i = 0; i < steps.size(); i++) {
@@ -1094,6 +1271,7 @@ public class AIPhoneAssistantService extends Service {
         sleepQuietly(BAR_RETOUCH_DELAY_MS);
         if (mOverlayController != null) {
             mOverlayController.setInterruptBarTouchable(true);
+            mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_OBSERVING);
         }
         if (!completed || mInterrupted) {
             return;
@@ -1120,6 +1298,7 @@ public class AIPhoneAssistantService extends Service {
         mAnalyzing.set(false);
         if (mOverlayController != null) {
             mOverlayController.hide();
+            mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_OBSERVING);
         }
         if (mInterrupted || !mIsRunning.get()) {
             return;
@@ -1193,11 +1372,16 @@ public class AIPhoneAssistantService extends Service {
         boolean alreadyPaused = mPaused.get();
         if (!alreadyPaused) {
             mPaused.set(true);
+            // If the capture thread is blocked in askUser(), let it return so
+            // the pause can take effect, and close the ask dialog underneath.
+            wakeAskWaiter();
+            cancelAskDialog();
             invalidateInFlightAnalysis();
             ChatStore.setTaskState(this, ChatStore.STATE_PAUSED);
             mChatStore.updateConversation(mConvId, ChatStore.STATE_PAUSED, null);
             if (mOverlayController != null) {
                 mOverlayController.hide();
+                mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_OBSERVING);
             }
         }
         // Include a "Continue" action on the notification so the user can
@@ -1342,6 +1526,8 @@ public class AIPhoneAssistantService extends Service {
         }
         boolean alreadyPaused = mPaused.get();
         mPaused.set(true);
+        wakeAskWaiter();
+        cancelAskDialog();
         if (!alreadyPaused) {
             invalidateInFlightAnalysis();
         }
@@ -1353,6 +1539,7 @@ public class AIPhoneAssistantService extends Service {
         if (mOverlayController != null) {
             mOverlayController.hideConfirmDialog();
             mOverlayController.hide();
+            mOverlayController.setInterruptBarPhase(InterruptBarView.PHASE_OBSERVING);
             // Keep an interactive way back: the bar's triple-tap reopens the
             // dialog and the notification carries a "Continue" action.
             mOverlayController.showInterruptBar(mInterruptBarListener);
@@ -1370,6 +1557,8 @@ public class AIPhoneAssistantService extends Service {
         mInterrupted = true;
         mPaused.set(false);
         mBackend.setAborted(true);
+        wakeAskWaiter();
+        cancelAskDialog();
         invalidateInFlightAnalysis();
         mOverlayController.hideConfirmDialog();
         mOverlayController.hide();

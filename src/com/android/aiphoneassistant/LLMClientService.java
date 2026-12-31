@@ -92,6 +92,8 @@ public class LLMClientService {
     // Strong rounds are allowed to think by default (they are the "ask the big
     // model to reason about the stuck screen" path). Can be turned off.
     public static final String KEY_STRONG_THINKING = "strong_thinking";
+    /** User's extra notes/strategy for the current task (shown in the confirm dialog). */
+    public static final String KEY_TASK_HINT = "task_hint";
     public static final boolean DEFAULT_STRONG_THINKING = true;
     // Ask the provider to skip hidden chain-of-thought on the fast path. Only
     // fields documented by the matching API family are sent (see
@@ -123,19 +125,19 @@ public class LLMClientService {
     // the fields parseDecision understands, coordinates in 0-1000.
     private static final String COORD =
             "{\"type\":\"integer\",\"minimum\":0,\"maximum\":1000}";
-    private static final String ACTION_SCHEMA = "{\"type\":\"object\",\"properties\":{"
+    static final String ACTION_SCHEMA = "{\"type\":\"object\",\"properties\":{"
             + "\"action\":{\"type\":\"string\",\"enum\":[\"tap\",\"swipe\",\"drag\","
             + "\"long_press\",\"double_tap\",\"scroll\",\"key_press\",\"text_input\","
             + "\"open_app\",\"open_shortcut\",\"list_apps\",\"open_uri\","
             + "\"expand_notifications\",\"expand_quick_settings\",\"wait\","
-            + "\"none\",\"done\"]},"
+            + "\"none\",\"done\",\"ask_user\"]},"
             + "\"x\":" + COORD + ",\"y\":" + COORD + ","
             + "\"endX\":" + COORD + ",\"endY\":" + COORD + ","
             + "\"deltaY\":{\"type\":\"integer\"},\"durationMs\":{\"type\":\"integer\"},"
             + "\"key\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},"
             + "\"app\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"},"
             + "\"shortcut\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},"
-            + "\"summary\":{\"type\":\"string\"}},"
+            + "\"summary\":{\"type\":\"string\"},\"question\":{\"type\":\"string\"}},"
             + "\"required\":[\"action\"],\"additionalProperties\":false}";
 
     // HTTP timeouts
@@ -219,6 +221,171 @@ public class LLMClientService {
         return !prefs.getString(KEY_ENDPOINT, "").trim().isEmpty();
     }
 
+    /** Result of the pre-task "what do I think you want" plan request. */
+    public interface PlanCallback {
+        void onPlan(String plan);
+
+        void onError(String message);
+    }
+
+    /**
+     * Ask the configured fast model (remote or on-device) for a short,
+     * human-readable plan of the task, shown in the confirmation dialog before
+     * execution starts. Never throws: failures land in {@link PlanCallback#onError}.
+     */
+    public void requestPlan(String task, PlanCallback callback) {
+        mExecutor.execute(() -> {
+            try {
+                SharedPreferences prefs = getPrefs(mContext);
+                String instructions = "You are the planning step of an Android phone agent. "
+                        + "Read the user's task and reply in the task's language with: "
+                        + "\"理解：<one sentence>\" then \"计划：\" and 2-5 short numbered steps. "
+                        + "Name the app and concrete buttons when obvious. "
+                        + "No JSON, no markdown headers, keep it under 120 words.";
+                String prompt = "Task: \"" + task + "\"\n"
+                        + "The phone is an Android tablet (landscape).";
+                boolean local = isLocalBackend(prefs);
+                Log.i(TAG, "Plan request (" + (local ? "local" : "remote") + "): "
+                        + shorten(task, 80));
+                String reply;
+                if (local) {
+                    requireLocal();
+                    reply = mLocal.generate(localModelPath(mContext), localAccel(mContext),
+                            instructions + "\n\n" + prompt, null, null);
+                } else {
+                    String endpoint = prefs.getString(KEY_ENDPOINT, "").trim();
+                    String apiKey = prefs.getString(KEY_API_KEY, "").trim();
+                    String fastModel = prefs.getString(KEY_MODEL_FAST, "").trim();
+                    if (fastModel.isEmpty()) {
+                        fastModel = prefs.getString(KEY_MODEL, "gpt-4o").trim();
+                    }
+                    if (endpoint.isEmpty()) {
+                        throw new IOException("No endpoint configured");
+                    }
+                    reply = sendToLLM(endpoint, apiKey, fastModel, instructions, prompt,
+                            null, false, true);
+                }
+                String result = reply == null ? "" : reply.trim();
+                if (result.isEmpty()) {
+                    throw new IOException("Empty plan reply");
+                }
+                mMainHandler.post(() -> callback.onPlan(result));
+            } catch (Exception e) {
+                Log.w(TAG, "Plan request failed", e);
+                String message = e.getMessage() == null ? e.toString() : e.getMessage();
+                mMainHandler.post(() -> callback.onError(message));
+            }
+        });
+    }
+
+    /** Result of the pre-flight clarity check. */
+    public interface IntentCallback {
+        /** needsConfirmation = the model wants to ask before starting. */
+        void onResult(boolean needsConfirmation, String question, String plan);
+    }
+
+    /** Parsed reply of the pre-flight intent check. */
+    static final class IntentCheck {
+        final boolean needsConfirmation;
+        final String question;
+        final String plan;
+
+        IntentCheck(boolean needsConfirmation, String question, String plan) {
+            this.needsConfirmation = needsConfirmation;
+            this.question = question == null ? "" : question.trim();
+            this.plan = plan == null ? "" : plan.trim();
+        }
+    }
+
+    /**
+     * Parse the fast model's intent-check JSON reply. Pure parsing (no Android
+     * calls) so it is unit-testable on a plain JVM. A malformed or empty reply
+     * yields the safe default: start without confirmation.
+     */
+    static IntentCheck parseIntentResponse(String reply) {
+        if (reply == null || reply.trim().isEmpty()) {
+            return new IntentCheck(false, "", "");
+        }
+        List<JSONObject> objects = extractTopLevelJsonObjects(reply);
+        JSONObject json = null;
+        for (JSONObject candidate : objects) {
+            // Prefer the object carrying the intent fields, so an earlier JSON
+            // example inside reasoning prose cannot win.
+            if (candidate.has("needs_confirmation")) {
+                json = candidate;
+            }
+        }
+        if (json == null && !objects.isEmpty()) {
+            json = objects.get(objects.size() - 1);
+        }
+        if (json == null) {
+            return new IntentCheck(false, "", "");
+        }
+        return new IntentCheck(
+                json.optBoolean("needs_confirmation", false),
+                json.optString("question", ""),
+                json.optString("plan", ""));
+    }
+
+    /**
+     * Quick pre-flight check: does the task need clarification before we start?
+     * Returns a small JSON from the fast model ({"needs_confirmation":bool,
+     * "question":"", "plan":""}). On any failure the task is treated as clear
+     * so a backend hiccup never blocks the user.
+     */
+    public void requestIntent(String task, IntentCallback callback) {
+        mExecutor.execute(() -> {
+            boolean needs = false;
+            String question = "";
+            String plan = "";
+            try {
+                SharedPreferences prefs = getPrefs(mContext);
+                String instructions = "You are the planning step of an Android phone agent. "
+                        + "Decide whether the task is clear enough to start. Reply with JSON only: "
+                        + "{\"needs_confirmation\":true/false,"
+                        + "\"question\":\"<one short question if needed, else empty>\","
+                        + "\"plan\":\"<2-5 short numbered steps in the task's language>\"}. "
+                        + "needs_confirmation=true only when a wrong guess would waste real work "
+                        + "(which app/account/video/person, or an ambiguous goal). "
+                        + "Simple goals like 'open settings' or 'open the product page of X' "
+                        + "are clear: needs_confirmation=false.";
+                String prompt = "Task: \"" + task + "\"\n"
+                        + "The phone is an Android tablet (landscape).";
+                boolean local = isLocalBackend(prefs);
+                String reply;
+                if (local) {
+                    requireLocal();
+                    reply = mLocal.generate(localModelPath(mContext), localAccel(mContext),
+                            instructions + "\n\n" + prompt, null, null);
+                } else {
+                    String endpoint = prefs.getString(KEY_ENDPOINT, "").trim();
+                    String apiKey = prefs.getString(KEY_API_KEY, "").trim();
+                    String fastModel = prefs.getString(KEY_MODEL_FAST, "").trim();
+                    if (fastModel.isEmpty()) {
+                        fastModel = prefs.getString(KEY_MODEL, "gpt-4o").trim();
+                    }
+                    if (endpoint.isEmpty()) {
+                        throw new IOException("No endpoint configured");
+                    }
+                    reply = sendToLLM(endpoint, apiKey, fastModel, instructions, prompt,
+                            null, false, false);
+                }
+                Log.i(TAG, "Intent check raw: " + shorten(reply, 200));
+                IntentCheck parsed = parseIntentResponse(reply);
+                needs = parsed.needsConfirmation;
+                question = parsed.question;
+                plan = parsed.plan;
+            } catch (Exception e) {
+                Log.w(TAG, "Intent check failed; starting without confirmation", e);
+                needs = false;
+            }
+            final boolean needsFinal = needs;
+            final String questionFinal = question;
+            final String planFinal = plan;
+            mMainHandler.post(() -> callback.onResult(needsFinal, questionFinal, planFinal));
+        });
+    }
+
     /**
      * Analyze a full-resolution screenshot against the given task.
      *
@@ -276,6 +443,7 @@ public class LLMClientService {
                 DEFAULT_DISABLE_THINKING);
         String modelPath = localModelPath(mContext);
         String accel = localAccel(mContext);
+        String taskHint = prefs.getString(KEY_TASK_HINT, "").trim();
 
         if ((!local && endpoint.isEmpty()) || task == null || task.trim().isEmpty()) {
             if (callback != null) {
@@ -308,7 +476,7 @@ public class LLMClientService {
                 // Static instructions are the cacheable system message; the
                 // per-round task/history/observations are the user message.
                 String instructions = buildInstructions(localBackend, escalatedRound);
-                String prompt = buildUserPrompt(task, scaled.getWidth(),
+                String prompt = buildUserPrompt(task, taskHint, scaled.getWidth(),
                         scaled.getHeight(), recentActions, observations);
                 String response;
                 if (localBackend) {
@@ -519,6 +687,9 @@ public class LLMClientService {
                 .append("{\"action\":\"expand_quick_settings\"}  // pull down quick settings\n")
                 .append("{\"action\":\"list_apps\",\"query\":\"<filter>\"}  // only if the name is unknown\n")
                 .append("{\"action\":\"wait\",\"durationMs\":<int>}  // screen still loading\n")
+                .append("{\"action\":\"ask_user\",\"question\":\"<one short question>\"}  ")
+                .append("// ONLY when genuinely ambiguous (which video/app/account/goal); ")
+                .append("the app pauses and asks the user, then continues\n")
                 .append("{\"action\":\"none\"}  // no useful action right now\n")
                 .append("{\"action\":\"done\",\"summary\":\"<one short sentence>\"}  ")
                 .append("// goal VISIBLY achieved; summary in the task's language\n")
@@ -528,12 +699,15 @@ public class LLMClientService {
                 .append("They run in order and then a new screenshot is taken, which is much ")
                 .append("faster for known blind sequences (search flow, game combos, repeated ")
                 .append("taps). Do NOT batch steps whose choice depends on intermediate screens, ")
-                .append("and never put open_app/open_shortcut/open_uri/list_apps/expand_notifications/expand_quick_settings inside steps.\n")
+                .append("and never put open_app/open_shortcut/open_uri/list_apps/expand_notifications/expand_quick_settings/ask_user inside steps.\n")
                 .append(normalizedCoords
                         ? "Coordinates are normalized to 0-" + NORMALIZED_COORDS
                                 + " on both axes (0,0 top-left). "
                         : "Coordinates are image pixels. ")
-                .append("Rules: tap only visible controls; never repeat a failed action; ")
+                .append("Rules: act on what the screen shows - do not ask the user about ")
+                .append("obvious next steps. Use ask_user only when a wrong guess would waste ")
+                .append("work (wrong app/account/video, unclear goal). ")
+                .append("tap only visible controls; never repeat a failed action; ")
                 .append("prefer open_app over hunting for icons; wait while loading; ")
                 .append("done only when the goal is clearly visible on this screen. ")
                 .append("To search inside an app: if list_apps shows an sc:search shortcut, use ")
@@ -548,11 +722,14 @@ public class LLMClientService {
      * instructions: it changes every round and therefore cannot be served from
      * the provider's prompt cache.
      */
-    private String buildUserPrompt(String task, int imageWidth, int imageHeight,
+    private String buildUserPrompt(String task, String taskHint, int imageWidth, int imageHeight,
             List<String> recentActions, List<String> observations) {
         StringBuilder p = new StringBuilder();
         p.append("Screenshot: ").append(imageWidth).append("x").append(imageHeight)
                 .append(" px. Task: \"").append(task).append("\"\n");
+        if (taskHint != null && !taskHint.trim().isEmpty()) {
+            p.append("User's extra notes (must follow): ").append(taskHint.trim()).append('\n');
+        }
         if (recentActions != null && !recentActions.isEmpty()) {
             p.append("Done so far (oldest first):\n");
             for (int i = 0; i < recentActions.size(); i++) {
@@ -887,22 +1064,14 @@ public class LLMClientService {
     }
 
     /**
-     * Parse the model's reply into a {@link LLMDecision} with REAL screen
-     * coordinates. Malformed replies or actions with missing required fields
-     * yield {@code none} — never a guessed default tap.
+     * Extract every valid top-level JSON object from a reply using a string-
+     * and escape-aware balanced brace scan, in order of appearance.
      */
-    /**
-     * Extract the decision JSON object from a model reply using a string- and
-     * escape-aware balanced brace scan. Prefers the last valid top-level object
-     * containing {@code "action"} or {@code "steps"} so earlier JSON examples
-     * inside reasoning prose do not break parsing.
-     */
-    static JSONObject extractDecisionJson(String response) {
+    static List<JSONObject> extractTopLevelJsonObjects(String response) {
+        List<JSONObject> objects = new ArrayList<>();
         if (response == null) {
-            return null;
+            return objects;
         }
-        JSONObject lastValid = null;
-        JSONObject lastDecision = null;
         int depth = 0;
         int start = -1;
         boolean inString = false;
@@ -937,19 +1106,38 @@ public class LLMClientService {
                     start = -1;
                     try {
                         JSONObject obj = new JSONObject(candidate);
-                        lastValid = obj;
-                        if (obj.has("action") || obj.has("steps")) {
-                            lastDecision = obj;
-                        }
+                        objects.add(obj);
                     } catch (JSONException ignored) {
                         // Not a valid JSON object; continue scanning.
                     }
                 }
             }
         }
+        return objects;
+    }
+
+    /**
+     * Extract the decision JSON object from a model reply. Prefers the last
+     * valid top-level object containing {@code "action"} or {@code "steps"} so
+     * earlier JSON examples inside reasoning prose do not break parsing.
+     */
+    static JSONObject extractDecisionJson(String response) {
+        JSONObject lastValid = null;
+        JSONObject lastDecision = null;
+        for (JSONObject obj : extractTopLevelJsonObjects(response)) {
+            lastValid = obj;
+            if (obj.has("action") || obj.has("steps")) {
+                lastDecision = obj;
+            }
+        }
         return lastDecision != null ? lastDecision : lastValid;
     }
 
+    /**
+     * Parse the model's reply into a {@link LLMDecision} with REAL screen
+     * coordinates. Malformed replies or actions with missing required fields
+     * yield {@code none} — never a guessed default tap.
+     */
     private LLMDecision parseDecision(String response, int screenW,
             int screenH, int imageW, int imageH) {
         if (response == null) {
@@ -1019,6 +1207,21 @@ public class LLMClientService {
 
             InputInjectionService.InputAction action;
             switch (actionType) {
+                case "ask_user":
+                case "ask":
+                case "clarify": {
+                    String question = json.optString("question", "").trim();
+                    if (question.isEmpty()) {
+                        question = json.optString("text", "").trim();
+                    }
+                    if (question.isEmpty()) {
+                        Log.w(TAG, "ask_user without a question, ignoring");
+                        return LLMDecision.none(response);
+                    }
+                    Log.i(TAG, "Model asks the user: " + shorten(question, 120));
+                    return LLMDecision.ask(question, response);
+                }
+
                 case "tap":
                 case "click":
                     if (!json.has("x") || !json.has("y")) {
@@ -1252,11 +1455,11 @@ public class LLMClientService {
 
     /**
      * What the model decided to do: perform an {@link #ACTION}, report the
-     * task {@link #DONE} (with a summary) or {@link #NONE} (nothing useful
-     * to do right now).
+     * task {@link #DONE} (with a summary), {@link #NONE} (nothing useful to do
+     * right now) or {@link #ASK} the user a clarifying question.
      */
     public static class LLMDecision {
-        public enum Kind { ACTION, DONE, NONE }
+        public enum Kind { ACTION, DONE, NONE, ASK }
 
         public final Kind kind;
         /** Non-null only for {@link Kind#ACTION}; coordinates in screen pixels. */
@@ -1265,6 +1468,8 @@ public class LLMClientService {
         public final List<InputInjectionService.InputAction> steps;
         /** One-sentence summary of what was achieved; only for {@link Kind#DONE}. */
         public final String summary;
+        /** Question for the user; only for {@link Kind#ASK}. */
+        public final String question;
         public final String raw;
         /**
          * How to describe the action in later prompts, in the model's own
@@ -1274,34 +1479,40 @@ public class LLMClientService {
 
         private LLMDecision(Kind kind, InputInjectionService.InputAction action,
                 List<InputInjectionService.InputAction> steps,
-                String summary, String raw, String historyEntry) {
+                String summary, String question, String raw, String historyEntry) {
             this.kind = kind;
             this.action = action;
             this.steps = steps;
             this.summary = summary;
+            this.question = question;
             this.raw = raw;
             this.historyEntry = historyEntry;
         }
 
         LLMDecision withHistoryEntry(String entry) {
-            return new LLMDecision(kind, action, steps, summary, raw, entry);
+            return new LLMDecision(kind, action, steps, summary, question, raw, entry);
         }
 
         public static LLMDecision action(InputInjectionService.InputAction action, String raw) {
-            return new LLMDecision(Kind.ACTION, action, null, null, raw, null);
+            return new LLMDecision(Kind.ACTION, action, null, null, null, raw, null);
+        }
+
+        /** The model needs the user to clarify something before acting. */
+        public static LLMDecision ask(String question, String raw) {
+            return new LLMDecision(Kind.ASK, null, null, null, question, raw, null);
         }
 
         public static LLMDecision batch(List<InputInjectionService.InputAction> steps,
                 String raw) {
-            return new LLMDecision(Kind.ACTION, steps.get(0), steps, null, raw, null);
+            return new LLMDecision(Kind.ACTION, steps.get(0), steps, null, null, raw, null);
         }
 
         public static LLMDecision done(String summary, String raw) {
-            return new LLMDecision(Kind.DONE, null, null, summary, raw, null);
+            return new LLMDecision(Kind.DONE, null, null, summary, null, raw, null);
         }
 
         public static LLMDecision none(String raw) {
-            return new LLMDecision(Kind.NONE, null, null, null, raw, null);
+            return new LLMDecision(Kind.NONE, null, null, null, null, raw, null);
         }
     }
 }

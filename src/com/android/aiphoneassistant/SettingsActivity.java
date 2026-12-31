@@ -61,6 +61,7 @@ public class SettingsActivity extends Activity {
     private TextView mStrongModelText;
     private TextView mThinkingText;
     private TextView mStrongThinkingText;
+    private TextView mTaskHintText;
     private TextView mApiKeyText;
     private TextView mIntervalText;
     private TextView mBackendText;
@@ -263,6 +264,16 @@ public class SettingsActivity extends Activity {
                 strongThinkingDisplayValue());
         layout.addView(createButton("Toggle Strong Model Thinking",
                 this::toggleStrongThinking));
+        addSpacer(layout);
+
+        // Persistent extra notes for every task prompt (also editable in the
+        // pre-flight task confirmation dialog).
+        mTaskHintText = createConfigRow(layout, "Task Notes (extra instructions)",
+                taskHintDisplayValue());
+        layout.addView(createButton("Edit Task Notes", () ->
+                showEditTextDialog("Task Notes", LLMClientService.KEY_TASK_HINT,
+                        "", "Extra instructions added to every task prompt, e.g. game daily "
+                                + "routine steps, preferred apps, things to avoid.")));
         addSpacer(layout);
 
         // API key
@@ -774,6 +785,15 @@ public class SettingsActivity extends Activity {
                 : "suppressed (same fast policy)";
     }
 
+    private String taskHintDisplayValue() {
+        String hint = mPrefs.getString(LLMClientService.KEY_TASK_HINT, "");
+        if (hint == null || hint.trim().isEmpty()) {
+            return "(none)";
+        }
+        String flat = hint.replace('\n', ' ').trim();
+        return flat.length() <= 80 ? flat : flat.substring(0, 77) + "…";
+    }
+
     private void toggleStrongThinking() {
         boolean current = mPrefs.getBoolean(LLMClientService.KEY_STRONG_THINKING,
                 LLMClientService.DEFAULT_STRONG_THINKING);
@@ -823,6 +843,9 @@ public class SettingsActivity extends Activity {
         }
         if (mStrongThinkingText != null) {
             mStrongThinkingText.setText(strongThinkingDisplayValue());
+        }
+        if (mTaskHintText != null) {
+            mTaskHintText.setText(taskHintDisplayValue());
         }
         mApiKeyText.setText(maskApiKey(mPrefs.getString(LLMClientService.KEY_API_KEY, "")));
         mIntervalText.setText(String.valueOf(mPrefs.getInt(LLMClientService.KEY_CAPTURE_INTERVAL,

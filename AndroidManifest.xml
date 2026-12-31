@@ -161,6 +161,16 @@
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
+        <!-- Small dialog the running task uses to ask the user a question
+             (ask_user action); answers are broadcast back to the service. -->
+        <activity
+            android:name=".AskUserActivity"
+            android:enabled="true"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:theme="@android:style/Theme.Material.Dialog.Alert" />
+
         <!-- Read-only transcript of one conversation; opened from the list
              or from task notifications. -->
         <activity
