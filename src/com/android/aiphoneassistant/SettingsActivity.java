@@ -23,7 +23,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.View;
 import android.view.WindowManager;
@@ -68,6 +70,7 @@ public class SettingsActivity extends Activity {
     private TextView mNpuDirText;
     private TextView mPrivilegedBackendText;
     private TextView mBackendModeText;
+    private TextView mOverlayPermissionText;
     private ChatStore mStore;
 
     private LLMClientService mTestClient;
@@ -90,6 +93,7 @@ public class SettingsActivity extends Activity {
         super.onResume();
         PrivilegedBackendManager.get(this).addStatusListener(mBackendStatusListener);
         updatePrivilegedBackendDisplay();
+        updateOverlayPermissionDisplay();
     }
 
     @Override
@@ -150,6 +154,17 @@ public class SettingsActivity extends Activity {
         layout.addView(createButton(
                 getString(R.string.settings_privileged_backend_mode_change),
                 this::editBackendMode));
+        addSpacer(layout);
+
+        // Overlay capability (WP2 Step 2.3): System builds use the status-bar
+        // window type; standalone builds need "Display over other apps" for the
+        // interrupt bar and pause dialog. Never crash when it is missing.
+        mOverlayPermissionText = createConfigRow(layout,
+                getString(R.string.settings_overlay_permission),
+                overlayPermissionDisplayValue());
+        layout.addView(createButton(
+                getString(R.string.settings_overlay_permission_grant),
+                this::requestOverlayPermission));
         addSpacer(layout);
 
         // Task (what the assistant should do; empty = idle)
@@ -429,6 +444,49 @@ public class SettingsActivity extends Activity {
                 })
                 .setNegativeButton(R.string.action_cancel, null)
                 .show();
+    }
+
+    // ------------------------------------------------------------------
+    // Overlay permission (WP2 Step 2.3)
+    // ------------------------------------------------------------------
+
+    private String overlayPermissionDisplayValue() {
+        if (OverlayController.hasInternalSystemWindowPermission(this)) {
+            return getString(R.string.settings_overlay_permission_system);
+        }
+        if (OverlayController.canDrawOverlays(this)) {
+            return getString(R.string.settings_overlay_permission_fallback);
+        }
+        return getString(R.string.settings_overlay_permission_missing);
+    }
+
+    private void updateOverlayPermissionDisplay() {
+        if (mOverlayPermissionText != null) {
+            mOverlayPermissionText.setText(overlayPermissionDisplayValue());
+        }
+    }
+
+    private void requestOverlayPermission() {
+        if (OverlayController.hasInternalSystemWindowPermission(this)) {
+            Toast.makeText(this, R.string.settings_overlay_permission_system,
+                    Toast.LENGTH_SHORT).show();
+            updateOverlayPermissionDisplay();
+            return;
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            android.util.Log.w(TAG, "Overlay permission settings unavailable", e);
+            try {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception e2) {
+                android.util.Log.w(TAG, "App details settings unavailable", e2);
+                Toast.makeText(this, R.string.toast_overlay_permission_open_failed,
+                        Toast.LENGTH_SHORT).show();
+            }
+        }
     }
 
     /**
@@ -735,6 +793,7 @@ public class SettingsActivity extends Activity {
     private void updateDisplay() {
         mTaskText.setText(taskDisplayValue());
         updatePrivilegedBackendDisplay();
+        updateOverlayPermissionDisplay();
         if (mProviderText != null) {
             mProviderText.setText(providerDisplayValue());
         }

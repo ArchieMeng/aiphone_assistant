@@ -21,6 +21,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.LauncherApps;
@@ -40,6 +41,7 @@ import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Main AI Phone Assistant Service.
@@ -72,6 +74,15 @@ public class AIPhoneAssistantService extends Service {
             "com.android.aiphoneassistant.action.ACTIVATE";
     public static final String ACTION_INTERRUPT =
             "com.android.aiphoneassistant.action.INTERRUPT";
+    /** Resume a paused / taken-over task from the dialog, a notification action
+     *  or WP3 live chat. Optionally carries {@link #EXTRA_STEERING} text. */
+    public static final String ACTION_STEER =
+            "com.android.aiphoneassistant.action.STEER";
+    /** Resume a paused / taken-over task without steering text. */
+    public static final String ACTION_RESUME =
+            "com.android.aiphoneassistant.action.RESUME";
+    /** Extra on {@link #ACTION_STEER}: user steering / correction text. */
+    public static final String EXTRA_STEERING = "steering";
 
     /** Broadcast on every task-state change; ChatActivity listens and refreshes. */
     public static final String BROADCAST_STATE_CHANGED =
@@ -84,6 +95,8 @@ public class AIPhoneAssistantService extends Service {
     private static final int NOTIFICATION_ID = 1001;
     private static final String RESULT_CHANNEL_ID = "ai_task_result";
     private static final int RESULT_NOTIFICATION_ID = 1002;
+    // PendingIntent request codes for the notification's "Continue" action.
+    private static final int REQUEST_RESUME = 1101;
 
     // How long to leave the "acting" overlay up after injecting an action
     private static final long ACT_HIDE_DELAY_MS = 220;
@@ -173,14 +186,60 @@ public class AIPhoneAssistantService extends Service {
     private String mLastActionDesc = "";
     private int mRepeatedActionCount = 0;
     // Generation counter for the in-flight analysis; bumped whenever a round
-    // ends so a late timeout callback knows it is stale.
-    private int mAnalyzeGen = 0;
+    // ends, is superseded or is cancelled (pause / steering) so a late timeout
+    // or cancelled callback knows it is stale.
+    private final AtomicInteger mAnalyzeGen = new AtomicInteger(0);
+    // Throttle the "overlay unavailable" toast (once per task / 15 s).
+    private long mLastOverlayUnavailableToastAt = 0L;
     /** Force the next captured frame to be analysed even without a visual change. */
     private volatile boolean mForceNextAnalysis = false;
 
     /** Cheap liveness check for the UI (ChatActivity header). */
     public static boolean isRunning() {
         return sRunning.get();
+    }
+
+    /**
+     * Deliver steering text to the currently running task (WP3 live chat,
+     * notification helpers, tests). Does nothing when no task is active: these
+     * actions never start a new task. Equivalent to sending
+     * {@link #ACTION_STEER} with {@link #EXTRA_STEERING}.
+     */
+    public static void requestSteering(Context context, String text) {
+        requestServiceAction(context, ACTION_STEER, text);
+    }
+
+    /** Resume a paused task without steering text (same as {@link #ACTION_RESUME}). */
+    public static void requestResume(Context context) {
+        requestServiceAction(context, ACTION_RESUME, null);
+    }
+
+    private static void requestServiceAction(Context context, String action, String steering) {
+        if (context == null) {
+            return;
+        }
+        if (!sRunning.get()) {
+            Log.i(TAG, "Ignoring " + action + ": no active task");
+            return;
+        }
+        Intent intent = new Intent(context, AIPhoneAssistantService.class);
+        intent.setAction(action);
+        if (steering != null) {
+            intent.putExtra(EXTRA_STEERING, steering);
+        }
+        try {
+            context.startService(intent);
+        } catch (IllegalStateException e) {
+            // Background start restriction: the service is already foreground
+            // when a task is active, so the foreground variant is allowed.
+            try {
+                context.startForegroundService(intent);
+            } catch (Exception e2) {
+                Log.w(TAG, "Failed to deliver " + action, e2);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to deliver " + action, e);
+        }
     }
 
     @Override
@@ -201,6 +260,7 @@ public class AIPhoneAssistantService extends Service {
         mLLMClientService = new LLMClientService(this);
         mFrameDetector = new FrameChangeDetector();
         mOverlayController = new OverlayController(this, mMainHandler);
+        mOverlayController.setOverlayUnavailableListener(this::onOverlayUnavailable);
         mChatStore = new ChatStore(this);
         TextInputAccessibilityService.ensureEnabled(this);
 
@@ -212,6 +272,33 @@ public class AIPhoneAssistantService extends Service {
         String action = intent != null && intent.getAction() != null
                 ? intent.getAction() : ACTION_ACTIVATE;
         Log.i(TAG, "AI Phone Assistant Service started (action=" + action + ")");
+
+        // Resume/steering entries (dialog, notification action, WP3 live chat).
+        // Only meaningful for a task that is already running or paused; these
+        // actions must never start a new task (that is ACTION_ACTIVATE only).
+        if (ACTION_STEER.equals(action) || ACTION_RESUME.equals(action)) {
+            String steering = ACTION_STEER.equals(action)
+                    ? intent.getStringExtra(EXTRA_STEERING) : "";
+            if (mIsRunning.get()) {
+                if (mInterrupted) {
+                    // Task is already winding down; let it finish cleanly.
+                    Log.i(TAG, "Ignoring " + action + ": task is winding down");
+                    return START_STICKY;
+                }
+                if (resumeWithSteering(steering)) {
+                    return START_STICKY;
+                }
+            }
+            Log.i(TAG, "Ignoring " + action + ": no active task to resume");
+            // A fresh service start from a stale notification action must still
+            // honour the startForegroundService() contract before stopping.
+            startForeground(NOTIFICATION_ID, buildFgNotification(
+                    getString(R.string.notification_starting)));
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
         startForeground(NOTIFICATION_ID, buildFgNotification(
                 getString(R.string.notification_starting)));
 
@@ -337,6 +424,7 @@ public class AIPhoneAssistantService extends Service {
         mActionHistory.clear();
         mObservations.clear();
         mForceNextAnalysis = false;
+        mLastOverlayUnavailableToastAt = 0L;
         // Enumerating a few hundred packages costs a second; get it off the
         // capture thread before the model first asks for apps.
         AppCatalog.warmUp(this);
@@ -511,7 +599,7 @@ public class AIPhoneAssistantService extends Service {
         }
         updateFgNotification(getString(R.string.notification_thinking));
 
-        final int gen = ++mAnalyzeGen;
+        final int gen = mAnalyzeGen.incrementAndGet();
         mCaptureHandler.removeCallbacks(mAnalyzeTimeout);
         mCaptureHandler.postDelayed(mAnalyzeTimeout, ANALYZE_TIMEOUT_MS);
 
@@ -566,7 +654,22 @@ public class AIPhoneAssistantService extends Service {
                 // Inject on the capture (background) thread, never the UI thread:
                 // the injectors block with Thread.sleep and would freeze the UI.
                 mCaptureHandler.post(() -> {
+                    if (gen != mAnalyzeGen.get()) {
+                        Log.i(TAG, "Ignoring late LLM decision (superseded or cancelled)");
+                        return;
+                    }
                     endAnalyzeRound();
+                    if (mPaused.get() || mInterrupted) {
+                        // Pause/stop raced with the response: drop the stale
+                        // decision. The next analysis after resume re-reads the
+                        // screen and the latest steering observation.
+                        Log.i(TAG, "Ignoring in-flight LLM decision: task paused/interrupted");
+                        mAnalyzing.set(false);
+                        if (mOverlayController != null) {
+                            mOverlayController.hide();
+                        }
+                        return;
+                    }
                     handleDecision(decision);
                 });
             }
@@ -574,6 +677,9 @@ public class AIPhoneAssistantService extends Service {
             @Override
             public void onInterrupted() {
                 mCaptureHandler.post(() -> {
+                    if (gen != mAnalyzeGen.get()) {
+                        return;
+                    }
                     endAnalyzeRound();
                     mAnalyzing.set(false);
                     if (mOverlayController != null) {
@@ -586,6 +692,10 @@ public class AIPhoneAssistantService extends Service {
             public void onError(String error) {
                 Log.e(TAG, "LLM analysis error: " + error);
                 mCaptureHandler.post(() -> {
+                    if (gen != mAnalyzeGen.get()) {
+                        Log.i(TAG, "Ignoring late LLM error (superseded or cancelled)");
+                        return;
+                    }
                     endAnalyzeRound();
                     handleLlmError();
                 });
@@ -786,8 +896,23 @@ public class AIPhoneAssistantService extends Service {
 
     /** Mark the current analysis round as finished and cancel its timeout. */
     private void endAnalyzeRound() {
-        mAnalyzeGen++;
+        mAnalyzeGen.incrementAndGet();
         mCaptureHandler.removeCallbacks(mAnalyzeTimeout);
+    }
+
+    /**
+     * Cancel the in-flight LLM round and invalidate its pending callbacks.
+     * Safe from any thread (used by pause, stop and live steering).
+     */
+    private void invalidateInFlightAnalysis() {
+        mAnalyzeGen.incrementAndGet();
+        if (mCaptureHandler != null) {
+            mCaptureHandler.removeCallbacks(mAnalyzeTimeout);
+        }
+        mAnalyzing.set(false);
+        if (mLLMClientService != null) {
+            mLLMClientService.cancelInFlight();
+        }
     }
 
     /** Abort the in-flight LLM request when one round exceeds the hard bound;
@@ -815,6 +940,13 @@ public class AIPhoneAssistantService extends Service {
     /** Called on the capture thread with the model's decision. */
     private void handleDecision(LLMClientService.LLMDecision decision) {
         try {
+            if (mInterrupted || mPaused.get()) {
+                // Stop/resume was requested while the request was in flight:
+                // skip the stale decision entirely. After a resume the frame
+                // detector is re-baselined and the screen is re-analyzed.
+                Log.i(TAG, "Skipping stale decision: task paused/interrupted");
+                return;
+            }
             // A decision (any kind) means the request succeeded; only
             // consecutive failures count towards the stall bound.
             mConsecutiveLlmErrors = 0;
@@ -1046,38 +1178,52 @@ public class AIPhoneAssistantService extends Service {
         }
     };
 
-    /** Pause the loop and ask the user whether to stop the task. */
+    /**
+     * Pause the loop and ask the user what to do next (continue / steer /
+     * manual takeover / stop). Also used to reopen the dialog after a manual
+     * takeover when the user triple-taps the interrupt bar again.
+     */
     private void pauseForConfirmation() {
-        if (!mIsRunning.get() || mPaused.get()) {
+        if (!mIsRunning.get() || mInterrupted) {
             return;
         }
-        mPaused.set(true);
-        ChatStore.setTaskState(this, ChatStore.STATE_PAUSED);
-        mChatStore.updateConversation(mConvId, ChatStore.STATE_PAUSED, null);
-        if (mOverlayController != null) {
-            mOverlayController.hide();
+        if (mOverlayController != null && mOverlayController.isConfirmDialogVisible()) {
+            return; // already asking
         }
-        updateFgNotification(getString(R.string.notification_paused));
+        boolean alreadyPaused = mPaused.get();
+        if (!alreadyPaused) {
+            mPaused.set(true);
+            invalidateInFlightAnalysis();
+            ChatStore.setTaskState(this, ChatStore.STATE_PAUSED);
+            mChatStore.updateConversation(mConvId, ChatStore.STATE_PAUSED, null);
+            if (mOverlayController != null) {
+                mOverlayController.hide();
+            }
+        }
+        // Include a "Continue" action on the notification so the user can
+        // resume even if the on-screen dialog cannot be shown (e.g. missing
+        // overlay permission in a standalone build).
+        updateFgNotification(getString(R.string.notification_paused), true);
         broadcastState(ChatStore.STATE_PAUSED);
-        mOverlayController.showConfirmDialog(mCurrentTask, mDialogListener);
+        if (mOverlayController != null) {
+            mOverlayController.showConfirmDialog(mCurrentTask, mDialogListener);
+        }
     }
 
     private final ConfirmDialogView.Listener mDialogListener = new ConfirmDialogView.Listener() {
         @Override
         public void onContinue() {
-            mPaused.set(false);
-            ChatStore.setTaskState(AIPhoneAssistantService.this, ChatStore.STATE_EXECUTING);
-            mChatStore.updateConversation(mConvId, ChatStore.STATE_EXECUTING, null);
-            mOverlayController.hideConfirmDialog();
-            mOverlayController.showInterruptBar(mInterruptBarListener);
-            // The user may have interacted while paused; re-baseline and give
-            // the model a fresh look at whatever is on screen now.
-            mFrameDetector.reset();
-            mLastEscalationAtMs = System.currentTimeMillis();
-            mForcedReanalyses = 0;
-            mForcedRound = false;
-            updateFgNotification(getString(R.string.notification_observing));
-            broadcastState(ChatStore.STATE_EXECUTING);
+            resumeWithSteering("");
+        }
+
+        @Override
+        public void onSteer(String text) {
+            resumeWithSteering(text);
+        }
+
+        @Override
+        public void onTakeover() {
+            takeoverManually();
         }
 
         @Override
@@ -1085,6 +1231,136 @@ public class AIPhoneAssistantService extends Service {
             beginInterrupt();
         }
     };
+
+    /**
+     * Resume a paused or paused-via-takeover task, optionally with steering
+     * text; also accepts steering while the task is running normally.
+     *
+     * <p>Public and safe to call from the UI thread, a binder thread, the
+     * capture thread or WP3 live chat: the state transition is posted to the
+     * main thread and the capture-side re-baseline is applied on the capture
+     * thread before the loop is unpaused. Returns true when the request was
+     * accepted (a task is active), false when no task is running.
+     *
+     * <p>Empty/blank steering behaves exactly like "continue": the frame
+     * detector is re-baselined and the next captured frame is analysed so the
+     * model sees whatever the user did on screen while paused. Non-empty
+     * steering additionally appends a "User steering: …" observation (and a
+     * transcript status line) and forces the next analysis to include it.
+     */
+    public boolean resumeWithSteering(String text) {
+        if (!mIsRunning.get() || mInterrupted || mCaptureHandler == null || mMainHandler == null) {
+            Log.i(TAG, "resumeWithSteering ignored: no active task");
+            return false;
+        }
+        final String steering = SteeringPolicy.normalize(text);
+        mMainHandler.post(() -> resumeWithSteeringOnMain(steering));
+        return true;
+    }
+
+    /** Main-thread half of {@link #resumeWithSteering(String)}. */
+    private void resumeWithSteeringOnMain(String steering) {
+        if (!mIsRunning.get() || mInterrupted) {
+            Log.i(TAG, "resumeWithSteering: task no longer active; ignoring");
+            return;
+        }
+        boolean wasPaused = mPaused.get()
+                || ChatStore.STATE_PAUSED.equals(ChatStore.getTaskState(this));
+        boolean hasSteering = steering != null && !steering.isEmpty();
+        if (hasSteering && mChatStore != null && mConvId > 0) {
+            // Record the steering line before the state broadcast so an open
+            // ChatActivity refresh already includes it.
+            mChatStore.appendStatus(mConvId, SteeringPolicy.formatStatus(
+                    getString(R.string.chat_status_steering_format), steering));
+        }
+        if (wasPaused) {
+            ChatStore.setTaskState(this, ChatStore.STATE_EXECUTING);
+            mChatStore.updateConversation(mConvId, ChatStore.STATE_EXECUTING, null);
+            if (mOverlayController != null) {
+                mOverlayController.hideConfirmDialog();
+                mOverlayController.hide();
+                mOverlayController.showInterruptBar(mInterruptBarListener);
+            }
+            updateFgNotification(getString(R.string.notification_observing));
+            broadcastState(ChatStore.STATE_EXECUTING);
+        } else if (hasSteering) {
+            updateFgNotification(
+                    getString(R.string.notification_steering_format, shorten(steering)));
+            broadcastState(ChatStore.STATE_EXECUTING);
+        }
+        // Apply the capture-side changes before unpausing: the capture loop
+        // runs on the same handler, so it cannot slip in between.
+        mCaptureHandler.post(() -> applyResumeOnCapture(wasPaused, steering));
+    }
+
+    /** Capture-thread half: append steering, re-baseline, force next analysis, unpause. */
+    private void applyResumeOnCapture(boolean wasPaused, String steering) {
+        if (!mIsRunning.get() || mInterrupted) {
+            return;
+        }
+        boolean hasSteering = steering != null && !steering.isEmpty();
+        if (hasSteering) {
+            String observation = SteeringPolicy.formatObservation(
+                    getString(R.string.observation_user_steering_format), steering);
+            addObservation(observation);
+        }
+        if (wasPaused || hasSteering) {
+            // Drop any stale round that might still be pending, then force the
+            // next captured frame through (re-baselining FrameChangeDetector).
+            invalidateInFlightAnalysis();
+            if (wasPaused) {
+                mFrameDetector.reset();
+            }
+            mForceNextAnalysis = true;
+            mLastEscalationAtMs = System.currentTimeMillis();
+            mForcedReanalyses = 0;
+            mForcedRound = false;
+        }
+        // Unpause last: the loop re-checks mPaused on its next iteration.
+        mPaused.set(false);
+        Log.i(TAG, "Resumed" + (wasPaused ? " from pause" : "")
+                + (hasSteering ? " with steering: " + shorten(steering) : ""));
+    }
+
+    /**
+     * Manual takeover: keep the loop paused (no capture analysis, no input
+     * injection), hide the dialog, restore the interrupt bar so triple-tap can
+     * reopen the dialog, and post a notification with a "Continue" action so
+     * the user can resume after operating the phone themselves.
+     */
+    private void takeoverManually() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            doTakeoverOnMain();
+        } else if (mMainHandler != null) {
+            mMainHandler.post(this::doTakeoverOnMain);
+        }
+    }
+
+    private void doTakeoverOnMain() {
+        if (!mIsRunning.get() || mInterrupted) {
+            return;
+        }
+        boolean alreadyPaused = mPaused.get();
+        mPaused.set(true);
+        if (!alreadyPaused) {
+            invalidateInFlightAnalysis();
+        }
+        ChatStore.setTaskState(this, ChatStore.STATE_PAUSED);
+        mChatStore.updateConversation(mConvId, ChatStore.STATE_PAUSED, null);
+        if (mChatStore != null && mConvId > 0) {
+            mChatStore.appendStatus(mConvId, getString(R.string.chat_status_takeover));
+        }
+        if (mOverlayController != null) {
+            mOverlayController.hideConfirmDialog();
+            mOverlayController.hide();
+            // Keep an interactive way back: the bar's triple-tap reopens the
+            // dialog and the notification carries a "Continue" action.
+            mOverlayController.showInterruptBar(mInterruptBarListener);
+        }
+        updateFgNotification(getString(R.string.notification_takeover), true);
+        broadcastState(ChatStore.STATE_PAUSED);
+        Log.i(TAG, "Manual takeover: loop paused; resume via notification or interrupt bar");
+    }
 
     /** User confirmed the stop: wind down everything and finish. */
     private void beginInterrupt() {
@@ -1094,9 +1370,10 @@ public class AIPhoneAssistantService extends Service {
         mInterrupted = true;
         mPaused.set(false);
         mBackend.setAborted(true);
-        mLLMClientService.cancelInFlight();
+        invalidateInFlightAnalysis();
         mOverlayController.hideConfirmDialog();
         mOverlayController.hide();
+        mOverlayController.hideInterruptBar();
         mCaptureHandler.post(this::endExecutionInterrupted);
     }
 
@@ -1157,6 +1434,10 @@ public class AIPhoneAssistantService extends Service {
 
     private void createNotificationChannels() {
         NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) {
+            Log.w(TAG, "NotificationManager unavailable; cannot create channels");
+            return;
+        }
 
         NotificationChannel channel = new NotificationChannel(
                 NOTIFICATION_CHANNEL_ID,
@@ -1185,26 +1466,66 @@ public class AIPhoneAssistantService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
+    /** Notification action: resume the paused/taken-over task (ACTION_RESUME). */
+    private PendingIntent resumeActionPendingIntent() {
+        Intent intent = new Intent(this, AIPhoneAssistantService.class);
+        intent.setAction(ACTION_RESUME);
+        return PendingIntent.getForegroundService(this, REQUEST_RESUME, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
     private Notification buildFgNotification(String statusText) {
+        return buildFgNotification(statusText, false);
+    }
+
+    private Notification buildFgNotification(String statusText, boolean withContinueAction) {
         String title = mCurrentTask != null && !mCurrentTask.isEmpty()
                 ? getString(R.string.notification_task_title_format, shorten(mCurrentTask))
                 : getString(R.string.notification_title);
-        return new Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
+        Notification.Builder builder = new Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
                 .setContentTitle(title)
                 .setContentText(statusText)
                 .setSmallIcon(android.R.drawable.ic_menu_info_details)
                 .setOngoing(true)
-                .setContentIntent(chatContentIntent())
-                .build();
+                .setContentIntent(chatContentIntent());
+        if (withContinueAction) {
+            try {
+                builder.addAction(new Notification.Action.Builder(
+                        android.R.drawable.ic_media_play,
+                        getString(R.string.notification_action_continue),
+                        resumeActionPendingIntent()).build());
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to add resume action to notification", e);
+            }
+        }
+        return builder.build();
     }
 
     private void updateFgNotification(String statusText) {
+        updateFgNotification(statusText, false);
+    }
+
+    private void updateFgNotification(String statusText, boolean withContinueAction) {
         NotificationManager nm = getSystemService(NotificationManager.class);
-        nm.notify(NOTIFICATION_ID, buildFgNotification(statusText));
+        if (nm == null) {
+            Log.w(TAG, "NotificationManager unavailable; cannot update notification");
+            return;
+        }
+        try {
+            nm.notify(NOTIFICATION_ID, buildFgNotification(statusText, withContinueAction));
+        } catch (SecurityException e) {
+            // Standalone builds may not hold POST_NOTIFICATIONS yet; the task
+            // must keep running even when notifications are suppressed.
+            Log.w(TAG, "Not allowed to post notification (POST_NOTIFICATIONS denied?)", e);
+        }
     }
 
     private void postResultNotification(String title, String text, long convId) {
         NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null) {
+            Log.w(TAG, "NotificationManager unavailable; cannot post result notification");
+            return;
+        }
         PendingIntent content = convId > 0
                 ? PendingIntent.getActivity(this, 0,
                         ChatActivity.intent(this, convId),
@@ -1220,7 +1541,11 @@ public class AIPhoneAssistantService extends Service {
                 .setAutoCancel(true)
                 .setContentIntent(content)
                 .build();
-        nm.notify(RESULT_NOTIFICATION_ID, notification);
+        try {
+            nm.notify(RESULT_NOTIFICATION_ID, notification);
+        } catch (SecurityException e) {
+            Log.w(TAG, "Not allowed to post result notification", e);
+        }
     }
 
     private void broadcastState(String state) {
@@ -1229,6 +1554,39 @@ public class AIPhoneAssistantService extends Service {
         intent.putExtra(EXTRA_TASK, mCurrentTask != null ? mCurrentTask : "");
         intent.putExtra(EXTRA_CONV, mConvId);
         sendBroadcast(intent);
+    }
+
+    /**
+     * Overlay controller callback (UI thread): the interrupt bar/dialog/effect
+     * could not be shown, usually because a standalone build lacks the
+     * "Display over other apps" permission. Never crash: log, toast the user
+     * and keep the task controllable via the notification's Continue action.
+     */
+    private void onOverlayUnavailable() {
+        Log.w(TAG, "Overlay windows unavailable; interrupt bar/dialog degraded");
+        if (mMainHandler == null) {
+            return;
+        }
+        mMainHandler.post(() -> {
+            if (!mIsRunning.get()) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (now - mLastOverlayUnavailableToastAt >= 15000L) {
+                mLastOverlayUnavailableToastAt = now;
+                Toast.makeText(this, R.string.toast_overlay_permission_missing,
+                        Toast.LENGTH_LONG).show();
+            }
+            // Keep the paused/takeover text (and its Continue action) when the
+            // dialog could not be shown; otherwise append the hint to the
+            // normal observing status.
+            boolean paused = mPaused.get()
+                    || ChatStore.STATE_PAUSED.equals(ChatStore.getTaskState(this));
+            String base = paused ? getString(R.string.notification_paused)
+                    : getString(R.string.notification_observing);
+            updateFgNotification(base + " · "
+                    + getString(R.string.notification_overlay_unavailable), paused);
+        });
     }
 
     // ------------------------------------------------------------------

@@ -32,6 +32,10 @@
     <string name="notification_thinking">Thinking…</string>
     <string name="notification_acting_format">%1$s</string>
     <string name="notification_paused">Paused — waiting for your confirmation</string>
+    <string name="notification_takeover">Manual takeover — paused. Tap Continue when you are done.</string>
+    <string name="notification_steering_format">Steering: %1$s</string>
+    <string name="notification_action_continue">Continue</string>
+    <string name="notification_overlay_unavailable">Overlay controls need &quot;Display over other apps&quot;</string>
 
     <!-- Task result notification channel -->
     <string name="notification_channel_result_name">Task results</string>
@@ -43,7 +47,7 @@
     <!-- Chat UI -->
     <string name="chat_subtitle_idle">Standby — send a task to activate</string>
     <string name="chat_subtitle_executing_format">Executing: %1$s</string>
-    <string name="chat_subtitle_paused">Paused — confirm in the dialog on screen</string>
+    <string name="chat_subtitle_paused">Paused — continue from the dialog, interrupt bar or notification</string>
     <string name="chat_input_hint">Describe a task, e.g. open the browser and search for the weather</string>
     <string name="chat_input_disabled">Task in progress — the phone is busy</string>
     <string name="chat_send">Send</string>
@@ -70,10 +74,15 @@
     <!-- Interrupt bar + confirm dialog -->
     <string name="toast_tap_more_to_pause">Tap 2 more times to pause the task</string>
     <string name="toast_tap_n_more_format">Tap %1$d more times to pause the task</string>
+    <string name="dialog_pause_title">Task paused — choose the next step</string>
     <string name="dialog_stop_title">Stop the current task?</string>
     <string name="dialog_stop_message_format">The assistant is executing: %1$s</string>
+    <string name="dialog_steering_hint">Add steering or extra instructions (optional)…</string>
     <string name="dialog_btn_continue">Keep going</string>
+    <string name="dialog_btn_steer">Steer &amp; resume</string>
+    <string name="dialog_btn_takeover">Take over</string>
     <string name="dialog_btn_stop_task">Stop task</string>
+    <string name="toast_overlay_permission_missing">Overlay permission missing. Grant &quot;Display over other apps&quot; so the interrupt bar and pause dialog can appear.</string>
 
     <!-- Chat message contents -->
     <string name="chat_status_started_format">Task started: %1$s</string>
@@ -81,6 +90,8 @@
     <string name="chat_status_stalled">No progress for a while, stopped automatically</string>
     <string name="chat_status_error_stalled">Several consecutive request failures, stopped automatically</string>
     <string name="chat_status_stopped">Assistant disabled — task stopped</string>
+    <string name="chat_status_steering_format">Steering: %1$s</string>
+    <string name="chat_status_takeover">Manual takeover — assistant paused. Resume from the notification or the interrupt bar.</string>
     <string name="chat_result_default">Task completed</string>
     <string name="chat_result_prefix_format">Task completed: %1$s</string>
 
@@ -102,6 +113,7 @@
     <string name="observation_open_app_unknown_format">open_app failed: no installed app matches &quot;%1$s&quot;. Call list_apps to see the installed apps.</string>
     <string name="observation_open_app_no_intent_format">open_app failed: %1$s has no launchable activity.</string>
     <string name="observation_open_app_failed_format">open_app failed for %1$s: %2$s</string>
+    <string name="observation_user_steering_format">User steering: %1$s</string>
 
     <!-- Status strings -->
     <string name="status_running">Running</string>
@@ -152,4 +164,12 @@
     <string name="toast_backend_refreshing">Refreshing privileged backend…</string>
     <string name="toast_backend_stop_first">Stop the assistant before refreshing the backend</string>
     <string name="toast_backend_mode_saved">Backend mode saved; it applies to the next task</string>
+
+    <!-- Overlay fallback / permissions (WP2 Step 2.3) -->
+    <string name="settings_overlay_permission">Overlay Windows</string>
+    <string name="settings_overlay_permission_system">System overlay (system privilege)</string>
+    <string name="settings_overlay_permission_fallback">Display over other apps: allowed</string>
+    <string name="settings_overlay_permission_missing">Display over other apps: not allowed</string>
+    <string name="settings_overlay_permission_grant">Grant Overlay Permission</string>
+    <string name="toast_overlay_permission_open_failed">Unable to open overlay permission settings</string>
 </resources>

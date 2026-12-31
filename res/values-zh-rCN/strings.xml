@@ -32,6 +32,10 @@
     <string name="notification_thinking">正在思考…</string>
     <string name="notification_acting_format">%1$s</string>
     <string name="notification_paused">已暂停——等待你确认</string>
+    <string name="notification_takeover">已手动接管——已暂停，完成后点“继续”</string>
+    <string name="notification_steering_format">纠偏：%1$s</string>
+    <string name="notification_action_continue">继续</string>
+    <string name="notification_overlay_unavailable">悬浮窗控制需要“显示在其他应用上层”权限</string>
 
     <!-- Task result notification channel -->
     <string name="notification_channel_result_name">任务结果</string>
@@ -43,7 +47,7 @@
     <!-- Chat UI -->
     <string name="chat_subtitle_idle">待命——发送任务即可激活</string>
     <string name="chat_subtitle_executing_format">执行中：%1$s</string>
-    <string name="chat_subtitle_paused">已暂停——请在屏幕上的对话框中确认</string>
+    <string name="chat_subtitle_paused">已暂停——可通过屏幕对话框、打断条或通知继续</string>
     <string name="chat_input_hint">描述一个任务，例如：打开浏览器查一下天气</string>
     <string name="chat_input_disabled">任务执行中——手机正被占用</string>
     <string name="chat_send">发送</string>
@@ -70,10 +74,15 @@
     <!-- Interrupt bar + confirm dialog -->
     <string name="toast_tap_more_to_pause">再点 2 次暂停任务</string>
     <string name="toast_tap_n_more_format">再点 %1$d 次暂停任务</string>
+    <string name="dialog_pause_title">任务已暂停，下一步怎么做？</string>
     <string name="dialog_stop_title">停止当前任务？</string>
     <string name="dialog_stop_message_format">助手正在执行：%1$s</string>
+    <string name="dialog_steering_hint">输入纠偏或补充指令（可选）…</string>
     <string name="dialog_btn_continue">继续执行</string>
+    <string name="dialog_btn_steer">纠偏续跑</string>
+    <string name="dialog_btn_takeover">手动接管</string>
     <string name="dialog_btn_stop_task">停止任务</string>
+    <string name="toast_overlay_permission_missing">缺少悬浮窗权限。请授予“显示在其他应用上层”权限，以便显示打断条和暂停对话框。</string>
 
     <!-- Chat message contents -->
     <string name="chat_status_started_format">任务开始：%1$s</string>
@@ -81,6 +90,8 @@
     <string name="chat_status_stalled">长时间无进展，已自动停止</string>
     <string name="chat_status_error_stalled">连续多次请求失败，已自动停止</string>
     <string name="chat_status_stopped">助手已停用，任务中止</string>
+    <string name="chat_status_steering_format">已纠偏：%1$s</string>
+    <string name="chat_status_takeover">已手动接管——助手已暂停。可通过通知或打断条恢复执行。</string>
     <string name="chat_result_default">任务完成</string>
     <string name="chat_result_prefix_format">任务完成：%1$s</string>
 
@@ -102,6 +113,7 @@
     <string name="observation_open_app_unknown_format">open_app 失败：没有匹配 &quot;%1$s&quot; 的应用。可先用 list_apps 查看已安装应用。</string>
     <string name="observation_open_app_no_intent_format">open_app 失败：%1$s 没有可启动的 Activity。</string>
     <string name="observation_open_app_failed_format">open_app 失败 %1$s：%2$s</string>
+    <string name="observation_user_steering_format">用户纠偏指令：%1$s</string>
 
     <!-- Status strings -->
     <string name="status_running">运行中</string>
@@ -152,4 +164,12 @@
     <string name="toast_backend_refreshing">正在刷新特权后端…</string>
     <string name="toast_backend_stop_first">请先停止助手再刷新后端</string>
     <string name="toast_backend_mode_saved">后端模式已保存，将在下一个任务生效</string>
+
+    <!-- 悬浮窗降级与权限（WP2 Step 2.3） -->
+    <string name="settings_overlay_permission">悬浮窗权限</string>
+    <string name="settings_overlay_permission_system">系统悬浮窗（系统特权）</string>
+    <string name="settings_overlay_permission_fallback">显示在其他应用上层：已允许</string>
+    <string name="settings_overlay_permission_missing">显示在其他应用上层：未允许</string>
+    <string name="settings_overlay_permission_grant">授予悬浮窗权限</string>
+    <string name="toast_overlay_permission_open_failed">无法打开悬浮窗权限设置</string>
 </resources>
