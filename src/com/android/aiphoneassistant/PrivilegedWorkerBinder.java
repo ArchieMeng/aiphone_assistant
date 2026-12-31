@@ -34,6 +34,11 @@ public class PrivilegedWorkerBinder extends IPrivilegedWorker.Stub {
         mCore = core;
     }
 
+    /** Access to the wrapped core for process-lifetime teardown in subclasses. */
+    protected final PrivilegedWorkerCore getCore() {
+        return mCore;
+    }
+
     @Override
     public CaptureResult captureDisplay(int displayId) {
         return mCore.captureDisplay(displayId);
@@ -107,5 +112,28 @@ public class PrivilegedWorkerBinder extends IPrivilegedWorker.Stub {
     @Override
     public String dumpUiTree(int displayId) {
         return mCore.dumpUiTree(displayId);
+    }
+
+    @Override
+    public boolean expandNotifications() {
+        return mCore.expandNotifications();
+    }
+
+    @Override
+    public boolean expandQuickSettings() {
+        return mCore.expandQuickSettings();
+    }
+
+    @Override
+    public void shutdown() {
+        // In-process System backend / Shizuku daemon user service stay alive;
+        // the root worker overrides this to exit its disposable app_process.
+    }
+
+    @Override
+    public void destroy() {
+        // Shizuku UserService reserved destroy transaction. A long-lived
+        // in-process binder ignores it; PrivilegedWorkerService/RootWorkerMain
+        // override it to release resources and exit their disposable process.
     }
 }

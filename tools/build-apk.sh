@@ -8,11 +8,16 @@
 #     BUILD_TOOLS or PATH) for the IPrivilegedWorker/CaptureResult contract
 #   - a pinned framework jar WITH hidden APIs (downloaded, sha256-checked)
 #   - the public AOSP *test* platform key (downloaded, sha256-checked)
+#   - the pinned Shizuku 13.1.5 API/provider jars (tools/fetch-shizuku.sh,
+#     sha256-checked; required by ShizukuBackend / RootBackend / ShizukuProvider)
 #   - optionally, the LiteRT-LM on-device LLM runtime + Kotlin/gson jars
 #     (WITH_LITERTLM=1; tools/fetch-litertlm.sh, sha256-checked)
 #
 # Usage:
-#   tools/build-apk.sh                    # -> out/AIPhoneAssistant.apk (+ .sha256)
+#   tools/build-apk.sh                    # system variant -> out/AIPhoneAssistant.apk (+ .sha256)
+#   BUILD_MODE=standalone tools/build-apk.sh
+#                                         # normal-app variant (no sharedUserId)
+#                                         #   -> out/AIPhoneAssistant-standalone.apk (+ .sha256)
 #   WITH_LITERTLM=1 tools/build-apk.sh    # + on-device LLM backend (~+22 MB)
 #
 # Environment (all optional):
@@ -20,6 +25,12 @@
 #                 $ANDROID_HOME/build-tools/*, else tools found on PATH)
 #   JAVAC         javac binary (default: javac on PATH)
 #   VERSION_CODE  default 35        VERSION_NAME  default 15
+#   BUILD_MODE    "system" (default) or "standalone". Standalone strips
+#                 android:sharedUserId="android.uid.system" from the manifest so
+#                 the APK installs as a normal app (Shizuku/Root transports) and
+#                 writes out/AIPhoneAssistant-standalone.apk.
+#   STANDALONE_VERSION_SUFFIX  appended to VERSION_NAME in standalone mode
+#                 (default "-standalone"; set empty to keep VERSION_NAME as-is)
 #   WITH_LITERTLM 1 = include the on-device LLM backend (src-litertlm/ +
 #                 LiteRT-LM runtime); default 0 = remote API only
 #
@@ -28,6 +39,8 @@
 # self-built LineageOS, NOT for official LineageOS builds). It is also not
 # sufficient on its own: the privileged install (priv-app placement,
 # privapp-permissions XML, SELinux policy) comes from the WD40 integration.
+# The standalone variant keeps the same package name and signing key but is a
+# normal app: it must use Shizuku or Root for privileged operations.
 
 set -euo pipefail
 
@@ -45,9 +58,19 @@ PEM_SHA256="9837de028f460c35cc8d3fa45f14eecce30f6fbfe4b93d399aef1acb80c20d14"
 
 VERSION_CODE="${VERSION_CODE:-35}"
 VERSION_NAME="${VERSION_NAME:-15}"
+STANDALONE_VERSION_SUFFIX="${STANDALONE_VERSION_SUFFIX--standalone}"
 JAVAC_EXPLICIT="${JAVAC+1}"
 JAVAC="${JAVAC:-javac}"
 WITH_LITERTLM="${WITH_LITERTLM:-0}"
+BUILD_MODE="${BUILD_MODE:-system}"
+
+case "$BUILD_MODE" in
+    system|standalone) ;;
+    *) echo "Invalid BUILD_MODE: $BUILD_MODE (expected system or standalone)" >&2; exit 1 ;;
+esac
+if [ "$BUILD_MODE" = standalone ]; then
+    VERSION_NAME="${VERSION_NAME}${STANDALONE_VERSION_SUFFIX}"
+fi
 
 # --- tool discovery --------------------------------------------------------
 if [ -z "${BUILD_TOOLS:-}" ] && [ -n "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}" ]; then
@@ -74,6 +97,15 @@ FW="$CACHE/android-35-hidden-api.jar"
 fetch "$FRAMEWORK_URL" "$FW" "$FRAMEWORK_SHA256"
 fetch "$KEY_BASE/platform.pk8" "$CACHE/platform.pk8" "$PK8_SHA256"
 fetch "$KEY_BASE/platform.x509.pem" "$CACHE/platform.x509.pem" "$PEM_SHA256"
+
+# Shizuku API + provider jars (pinned 13.1.5). Fetched on first use; cached in
+# libs/shizuku (gitignored), same pattern as the LiteRT-LM runtime below.
+SHIZUKU="$ROOT/libs/shizuku"
+if [ ! -f "$SHIZUKU/api.jar" ] || [ ! -f "$SHIZUKU/provider.jar" ] \
+        || [ ! -f "$SHIZUKU/Android.bp" ]; then
+    "$ROOT/tools/fetch-shizuku.sh"
+fi
+SHIZUKU_JARS=("$SHIZUKU/api.jar" "$SHIZUKU/provider.jar")
 
 # Optional on-device LLM runtime (LiteRT-LM AAR + Kotlin/gson jars).
 SRC_DIRS=(src)
@@ -126,6 +158,7 @@ if [ "$WITH_LITERTLM" = 1 ]; then
     )
 fi
 CLASSPATH="$FW"
+for jar in "${SHIZUKU_JARS[@]}"; do CLASSPATH="$CLASSPATH:$jar"; done
 for jar in "${LIB_JARS[@]}"; do CLASSPATH="$CLASSPATH:$jar"; done
 
 rm -rf "$WORK"; mkdir -p "$WORK"/{gen,gen-aidl,classes,dex,lib/arm64-v8a}
@@ -135,11 +168,24 @@ cd "$ROOT"
 #    an old APK's resources.arsc silently misrenders strings).
 #    With LiteRT-LM the JNI lib is mapped straight from the APK, so mark it
 #    extractNativeLibs="false" (Soong does the same via use_embedded_native_libs).
+#    With BUILD_MODE=standalone strip android:sharedUserId so the APK installs
+#    as a normal app on any ROM (Shizuku/Root transports).
 MANIFEST=AndroidManifest.xml
-if [ "$WITH_LITERTLM" = 1 ]; then
+if [ "$WITH_LITERTLM" = 1 ] || [ "$BUILD_MODE" = standalone ]; then
     MANIFEST="$WORK/AndroidManifest.xml"
-    sed 's|<application|<application android:extractNativeLibs="false"|' \
-        AndroidManifest.xml > "$MANIFEST"
+    if [ "$BUILD_MODE" = standalone ]; then
+        sed -E 's/[[:space:]]+android:sharedUserId="[^"]*"//g' \
+            AndroidManifest.xml > "$MANIFEST"
+    else
+        cp AndroidManifest.xml "$MANIFEST"
+    fi
+    if [ "$WITH_LITERTLM" = 1 ]; then
+        sed -i 's|<application|<application android:extractNativeLibs="false"|' "$MANIFEST"
+    fi
+fi
+if [ "$BUILD_MODE" = standalone ] && grep -q 'android:sharedUserId=' "$MANIFEST"; then
+    echo "BUILD_MODE=standalone: failed to strip sharedUserId from manifest" >&2
+    exit 1
 fi
 "$AAPT2" compile --dir res -o "$WORK/res.zip"
 "$AAPT2" link -o "$WORK/full-res.apk" -I "$FW" \
@@ -163,9 +209,13 @@ find "${SRC_DIRS[@]}" "$WORK/gen" "$WORK/gen-aidl" -name '*.java' > "$WORK/sourc
 # 4. Dex (app classes + any LiteRT-LM/Kotlin jars; d8 emits classes2.dex...
 #    as needed - native multidex at min-api 34).
 find "$WORK/classes" -name '*.class' > "$WORK/classlist.txt"
+D8_INPUTS=("${SHIZUKU_JARS[@]}")
+if [ "${#LIB_JARS[@]}" -gt 0 ]; then
+    D8_INPUTS+=("${LIB_JARS[@]}")
+fi
 "$D8" --release --min-api 34 --lib "$FW" --output "$WORK/dex" \
     --map-diagnostics warning none \
-    @"$WORK/classlist.txt" ${LIB_JARS[@]+"${LIB_JARS[@]}"}
+    @"$WORK/classlist.txt" "${D8_INPUTS[@]}"
 
 # 5. Assemble, align, sign. The JNI lib (if any) is stored uncompressed and
 #    page-aligned (extractNativeLibs="false" in the manifest).
@@ -180,8 +230,12 @@ fi
 # -P 16: 16 KB page alignment (build-tools >= 35); older zipalign: 4 KB (-p).
 if "$ZIPALIGN" 2>&1 | grep -q -- '-P <pagesize'; then ALIGN_SO=(-P 16); else ALIGN_SO=(-p); fi
 "$ZIPALIGN" -f "${ALIGN_SO[@]}" 4 "$WORK/final.apk" "$WORK/final-aligned.apk"
+OUT_APK="$OUT/AIPhoneAssistant.apk"
+if [ "$BUILD_MODE" = standalone ]; then
+    OUT_APK="$OUT/AIPhoneAssistant-standalone.apk"
+fi
 "$APKSIGNER" sign --key "$CACHE/platform.pk8" --cert "$CACHE/platform.x509.pem" \
-    --out "$OUT/AIPhoneAssistant.apk" "$WORK/final-aligned.apk"
-"$APKSIGNER" verify --print-certs "$OUT/AIPhoneAssistant.apk" | head -2
-(cd "$OUT" && sha256sum AIPhoneAssistant.apk > AIPhoneAssistant.apk.sha256)
-echo "Built $OUT/AIPhoneAssistant.apk (on-device LLM backend: $([ "$WITH_LITERTLM" = 1 ] && echo included || echo not included))"
+    --out "$OUT_APK" "$WORK/final-aligned.apk"
+"$APKSIGNER" verify --print-certs "$OUT_APK" | head -2
+(cd "$OUT" && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
+echo "Built $OUT_APK (mode: $BUILD_MODE, on-device LLM backend: $([ "$WITH_LITERTLM" = 1 ] && echo included || echo not included))"

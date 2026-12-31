@@ -16,6 +16,7 @@
 
 package com.android.aiphoneassistant;
 
+import android.app.StatusBarManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -45,6 +46,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Reusable core for all platform-privileged device operations (WP2 Step 2.1):
@@ -607,6 +609,10 @@ public class PrivilegedWorkerCore {
                 return textInput(action.text);
             case SCROLL:
                 return scroll(action.x, action.y, action.deltaY);
+            case EXPAND_NOTIFICATIONS:
+                return expandNotifications();
+            case EXPAND_QUICK_SETTINGS:
+                return expandQuickSettings();
             case WAIT:
                 Log.i(TAG, "Waiting " + action.durationMs + "ms for screen to settle");
                 sleepCancellable(action.durationMs);
@@ -1028,6 +1034,82 @@ public class PrivilegedWorkerCore {
             return KeyEvent.KEYCODE_ENTER;
         }
         return 0;
+    }
+
+    // ------------------------------------------------------------------
+    // System panels (notification shade / quick settings)
+    // ------------------------------------------------------------------
+
+    /**
+     * Pull down the notification shade. Prefers the in-process
+     * {@link StatusBarManager} when a usable Context exists (System mode and
+     * the root worker's system context); otherwise falls back to the shell
+     * {@code cmd statusbar} entry point, which works for the shell-uid Shizuku
+     * user service.
+     */
+    public boolean expandNotifications() {
+        return expandPanel(true);
+    }
+
+    /** Pull down the quick-settings shade; see {@link #expandNotifications()}. */
+    public boolean expandQuickSettings() {
+        return expandPanel(false);
+    }
+
+    private boolean expandPanel(boolean notifications) {
+        if (mAborted) {
+            return false;
+        }
+        if (mContext != null) {
+            try {
+                StatusBarManager statusBar = mContext.getSystemService(StatusBarManager.class);
+                if (statusBar != null) {
+                    if (notifications) {
+                        statusBar.expandNotificationsPanel();
+                    } else {
+                        statusBar.expandSettingsPanel(null);
+                    }
+                    Log.i(TAG, notifications
+                            ? "Notification shade opened via StatusBarManager"
+                            : "Quick settings opened via StatusBarManager");
+                    return true;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "StatusBarManager expand failed; trying cmd statusbar", t);
+            }
+        }
+        String command = notifications
+                ? "cmd statusbar expand-notifications"
+                : "cmd statusbar expand-settings";
+        Process process = null;
+        try {
+            process = Runtime.getRuntime().exec(new String[]{"sh", "-c", command});
+            boolean finished = process.waitFor(3, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroy();
+                Log.w(TAG, "Timed out running: " + command);
+                return false;
+            }
+            int exit = process.exitValue();
+            if (exit == 0) {
+                Log.i(TAG, "Expanded panel via: " + command);
+                return true;
+            }
+            Log.w(TAG, "Command failed (" + exit + "): " + command);
+        } catch (Exception e) {
+            Log.w(TAG, "Panel expand command failed: " + command, e);
+        } finally {
+            if (process != null) {
+                try {
+                    process.getInputStream().close();
+                    process.getErrorStream().close();
+                    process.getOutputStream().close();
+                } catch (Exception ignored) {
+                    // Best-effort cleanup.
+                }
+            }
+        }
+        return false;
     }
 
     /**

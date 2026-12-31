@@ -21,7 +21,6 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.app.StatusBarManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.LauncherApps;
@@ -197,6 +196,8 @@ public class AIPhoneAssistantService extends Service {
         mCaptureHandler = new Handler(mCaptureThread.getLooper());
 
         mBackend = PrivilegedBackendManager.create(this);
+        Log.i(TAG, "Privileged backend: "
+                + PrivilegedBackendManager.get(this).getStatus());
         mLLMClientService = new LLMClientService(this);
         mFrameDetector = new FrameChangeDetector();
         mOverlayController = new OverlayController(this, mMainHandler);
@@ -686,27 +687,24 @@ public class AIPhoneAssistantService extends Service {
             boolean notifications = action.type
                     == InputInjectionService.ActionType.EXPAND_NOTIFICATIONS;
             desc = notifications ? "expand_notifications" : "expand_quick_settings";
+            boolean expanded = false;
             try {
-                StatusBarManager statusBar = getSystemService(StatusBarManager.class);
-                if (statusBar == null) {
-                    Log.w(TAG, "StatusBarManager unavailable");
-                    observation = desc + " failed: StatusBarManager unavailable.";
-                } else if (notifications) {
-                    statusBar.expandNotificationsPanel();
-                    desc = "Notification shade opened";
-                    observation = "Notification shade opened.";
-                    mFrameDetector.notifyActionInjected();
-                    sleepQuietly(500);
-                } else {
-                    statusBar.expandSettingsPanel(null);
-                    desc = "Quick settings opened";
-                    observation = "Quick settings opened.";
-                    mFrameDetector.notifyActionInjected();
-                    sleepQuietly(500);
-                }
+                // Route through the privileged backend: System mode calls
+                // StatusBarManager in-process; Shizuku/Root perform the same
+                // operation in the worker (standalone builds cannot use the
+                // hidden StatusBarManager / panel permission directly).
+                expanded = mBackend.executeAction(action);
             } catch (Exception e) {
                 Log.w(TAG, "Panel expand failed", e);
-                observation = desc + " failed: " + String.valueOf(e.getMessage());
+            }
+            if (expanded) {
+                desc = notifications ? "Notification shade opened" : "Quick settings opened";
+                observation = notifications ? "Notification shade opened."
+                        : "Quick settings opened.";
+                mFrameDetector.notifyActionInjected();
+                sleepQuietly(500);
+            } else {
+                observation = desc + " failed: panel expand unavailable.";
             }
         } else {
             String requested = action.app == null ? "" : action.app.trim();

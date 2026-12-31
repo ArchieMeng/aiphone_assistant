@@ -140,4 +140,16 @@
     <string name="action_close">Close</string>
     <string name="accessibility_text_service_label">AIPhoneAssistant text input</string>
     <string name="accessibility_text_service_description">Lets the assistant insert text into the focused field through the native accessibility API.</string>
+
+    <!-- Privileged backend (WP2 Step 2.2) -->
+    <string name="settings_privileged_backend">Privileged Backend</string>
+    <string name="settings_privileged_backend_refresh">Refresh / Authorize Backend</string>
+    <string name="settings_privileged_backend_mode">Privileged Backend Mode</string>
+    <string name="settings_privileged_backend_mode_change">Change Backend Mode</string>
+    <string name="settings_privileged_backend_mode_auto_label">Auto (System → Shizuku → Root)</string>
+    <string name="settings_privileged_backend_mode_system_label">System (in-process)</string>
+    <string name="settings_privileged_backend_mode_root_label">Root (su)</string>
+    <string name="toast_backend_refreshing">Refreshing privileged backend…</string>
+    <string name="toast_backend_stop_first">Stop the assistant before refreshing the backend</string>
+    <string name="toast_backend_mode_saved">Backend mode saved; it applies to the next task</string>
 </resources>

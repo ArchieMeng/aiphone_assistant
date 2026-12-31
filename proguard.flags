@@ -7,6 +7,31 @@
 -keep class com.android.aiphoneassistant.SettingsActivity { *; }
 -keep class com.android.aiphoneassistant.BootReceiver { *; }
 
+# WP2 Step 2.2: manifest components and dynamically-loaded worker classes.
+# - ShizukuProvider is instantiated by the framework from the manifest.
+# - PrivilegedBridgeProvider receives the root worker's binder.
+# - PrivilegedWorkerService is loaded by name by the Shizuku server (both the
+#   no-arg and Context constructors are looked up reflectively).
+# - RootWorkerMain is the app_process start class named on the root command line.
+-keep class com.android.aiphoneassistant.PrivilegedBridgeProvider { *; }
+-keep class com.android.aiphoneassistant.PrivilegedWorkerService { *; }
+-keep class com.android.aiphoneassistant.RootWorkerMain { *; }
+-keep class com.android.aiphoneassistant.PrivilegedWorkerBinder { *; }
+-keep class com.android.aiphoneassistant.PrivilegedWorkerCore { *; }
+
+# Shizuku API / provider: BinderContainer is parceled across processes and its
+# CREATOR is looked up reflectively; ShizukuProvider/Shizuku/Sui are driven by
+# the framework and the Shizuku server through manifest/provider/binder names.
+-keep class rikka.shizuku.** { *; }
+-keep class rikka.sui.** { *; }
+-keep class moe.shizuku.** { *; }
+
+# AIDL contract and CaptureResult Parcelable (CREATOR reflective lookup).
+-keep class com.android.aiphoneassistant.IPrivilegedWorker { *; }
+-keep class com.android.aiphoneassistant.IPrivilegedWorker$* { *; }
+-keep class com.android.aiphoneassistant.CaptureResult { *; }
+-keep class com.android.aiphoneassistant.CaptureResult$* { *; }
+
 # Keep inner classes (callbacks, action types) accessed across boundaries
 -keepclassmembers class com.android.aiphoneassistant.** { *; }
 
@@ -26,3 +51,4 @@
 -dontwarn kotlinx.**
 -dontwarn com.google.errorprone.annotations.**
 -dontwarn org.jetbrains.annotations.**
+-dontwarn androidx.annotation.**

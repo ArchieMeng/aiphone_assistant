@@ -73,13 +73,19 @@ echo "[1/2] Syncing sources to $APP_DEST ..."
 rm -rf "$APP_DEST/src" "$APP_DEST/src-litertlm" "$APP_DEST/res" "$APP_DEST/libs"
 cp -r "$APP_SOURCE/src" "$APP_DEST/"
 cp -r "$APP_SOURCE/res" "$APP_DEST/"
+# Shizuku API/provider jars are always required (Android.bp static_libs
+# aiphone-shizuku-api/-provider). The fetch script is cached and idempotent.
+"$APP_SOURCE/tools/fetch-shizuku.sh"
+mkdir -p "$APP_DEST/libs"
+cp -r "$APP_SOURCE/libs/shizuku" "$APP_DEST/libs/"
 if [ "${WITH_LITERTLM:-0}" = 1 ]; then
     # Optional on-device LLM backend: sources + LiteRT-LM runtime (libs/,
     # incl. its generated Android.bp). The product must ALSO set
     #   $(call soong_config_set,aiphoneassistant,with_litertlm,true)
     # or Soong builds the remote-only app.
     "$APP_SOURCE/tools/fetch-litertlm.sh"
-    cp -r "$APP_SOURCE/src-litertlm" "$APP_SOURCE/libs" "$APP_DEST/"
+    cp -r "$APP_SOURCE/src-litertlm" "$APP_DEST/"
+    cp -r "$APP_SOURCE/libs/litertlm" "$APP_DEST/libs/"
 fi
 cp "$APP_SOURCE/Android.bp" "$APP_SOURCE/AndroidManifest.xml" \
    "$APP_SOURCE/privapp-permissions-aiphoneassistant.xml" \

@@ -66,9 +66,12 @@ public class SettingsActivity extends Activity {
     private TextView mModelPathText;
     private TextView mAccelText;
     private TextView mNpuDirText;
+    private TextView mPrivilegedBackendText;
+    private TextView mBackendModeText;
     private ChatStore mStore;
 
     private LLMClientService mTestClient;
+    private Runnable mBackendStatusListener;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -78,7 +81,21 @@ public class SettingsActivity extends Activity {
 
         mPrefs = LLMClientService.getPrefs(this);
         mStore = new ChatStore(this);
+        mBackendStatusListener = () -> runOnUiThread(this::updatePrivilegedBackendDisplay);
         createUI();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        PrivilegedBackendManager.get(this).addStatusListener(mBackendStatusListener);
+        updatePrivilegedBackendDisplay();
+    }
+
+    @Override
+    protected void onPause() {
+        PrivilegedBackendManager.get(this).removeStatusListener(mBackendStatusListener);
+        super.onPause();
     }
 
     private void createUI() {
@@ -117,6 +134,22 @@ public class SettingsActivity extends Activity {
         enableLayout.addView(enableLabel);
         enableLayout.addView(mEnableSwitch);
         layout.addView(enableLayout);
+        addSpacer(layout);
+
+        // Privileged transport: System (in-process) / Shizuku / Root. Shown so
+        // the user can see which backend is active, authorize Shizuku, or
+        // force a mode when the automatic choice is wrong.
+        mPrivilegedBackendText = createConfigRow(layout,
+                getString(R.string.settings_privileged_backend),
+                privilegedBackendDisplayValue());
+        layout.addView(createButton(getString(R.string.settings_privileged_backend_refresh),
+                this::refreshPrivilegedBackend));
+        mBackendModeText = createConfigRow(layout,
+                getString(R.string.settings_privileged_backend_mode),
+                backendModeDisplayValue());
+        layout.addView(createButton(
+                getString(R.string.settings_privileged_backend_mode_change),
+                this::editBackendMode));
         addSpacer(layout);
 
         // Task (what the assistant should do; empty = idle)
@@ -313,6 +346,89 @@ public class SettingsActivity extends Activity {
     private String taskDisplayValue() {
         String task = mPrefs.getString(LLMClientService.KEY_TASK, "");
         return task == null || task.trim().isEmpty() ? "(not set - assistant idles)" : task;
+    }
+
+    // ------------------------------------------------------------------
+    // Privileged backend (WP2 Step 2.2)
+    // ------------------------------------------------------------------
+
+    private String privilegedBackendDisplayValue() {
+        PrivilegedBackendManager manager = PrivilegedBackendManager.get(this);
+        return manager.getDisplayName() + " - " + manager.getStatus();
+    }
+
+    private String backendModeDisplayValue() {
+        String mode = PrivilegedBackendManager.getMode(this);
+        if (PrivilegedBackendManager.MODE_SYSTEM.equals(mode)) {
+            return getString(R.string.settings_privileged_backend_mode_system_label);
+        }
+        if (PrivilegedBackendManager.MODE_SHIZUKU.equals(mode)) {
+            return "Shizuku";
+        }
+        if (PrivilegedBackendManager.MODE_ROOT.equals(mode)) {
+            return getString(R.string.settings_privileged_backend_mode_root_label);
+        }
+        return getString(R.string.settings_privileged_backend_mode_auto_label);
+    }
+
+    private void updatePrivilegedBackendDisplay() {
+        if (mPrivilegedBackendText != null) {
+            mPrivilegedBackendText.setText(privilegedBackendDisplayValue());
+        }
+        if (mBackendModeText != null) {
+            mBackendModeText.setText(backendModeDisplayValue());
+        }
+    }
+
+    private void refreshPrivilegedBackend() {
+        if (AIPhoneAssistantService.isRunning()) {
+            Toast.makeText(this, R.string.toast_backend_stop_first, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, R.string.toast_backend_refreshing, Toast.LENGTH_SHORT).show();
+        PrivilegedBackendManager manager = PrivilegedBackendManager.get(this);
+        new Thread(() -> {
+            manager.refresh();
+            runOnUiThread(this::updatePrivilegedBackendDisplay);
+        }, "aiphone-backend-refresh").start();
+    }
+
+    private void editBackendMode() {
+        final String[] modes = {
+                PrivilegedBackendManager.MODE_AUTO,
+                PrivilegedBackendManager.MODE_SYSTEM,
+                PrivilegedBackendManager.MODE_SHIZUKU,
+                PrivilegedBackendManager.MODE_ROOT,
+        };
+        String[] labels = {
+                getString(R.string.settings_privileged_backend_mode_auto_label),
+                getString(R.string.settings_privileged_backend_mode_system_label),
+                "Shizuku",
+                getString(R.string.settings_privileged_backend_mode_root_label),
+        };
+        String current = PrivilegedBackendManager.getMode(this);
+        int checked = 0;
+        for (int i = 0; i < modes.length; i++) {
+            if (modes[i].equals(current)) {
+                checked = i;
+                break;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.settings_privileged_backend_mode)
+                .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+                    PrivilegedBackendManager.setMode(this, modes[which]);
+                    dialog.dismiss();
+                    updatePrivilegedBackendDisplay();
+                    if (AIPhoneAssistantService.isRunning()) {
+                        Toast.makeText(this, R.string.toast_backend_mode_saved,
+                                Toast.LENGTH_SHORT).show();
+                    } else {
+                        refreshPrivilegedBackend();
+                    }
+                })
+                .setNegativeButton(R.string.action_cancel, null)
+                .show();
     }
 
     /**
@@ -618,6 +734,7 @@ public class SettingsActivity extends Activity {
 
     private void updateDisplay() {
         mTaskText.setText(taskDisplayValue());
+        updatePrivilegedBackendDisplay();
         if (mProviderText != null) {
             mProviderText.setText(providerDisplayValue());
         }

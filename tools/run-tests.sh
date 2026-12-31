@@ -10,6 +10,8 @@
 #      export https_proxy/http_proxy before running.
 #        - .cache/android-35-hidden-api.jar (same pin/sha256 as tools/build-apk.sh)
 #        - .cache/json-20240303.jar (Maven org.json:json:20240303, sha256 pinned)
+#        - libs/shizuku/{api,provider}.jar (Shizuku 13.1.5, same pin as
+#          tools/build-apk.sh; fetched via tools/fetch-shizuku.sh if missing)
 #   2. Generates the app's R.java. With aapt2 (Android build-tools >= 35) the
 #      real R is generated from res/ + AndroidManifest.xml; when aapt2 is not
 #      available a compile-only R.java is derived from the R.* references in
@@ -258,6 +260,16 @@ cd "$ROOT"
 fetch "$FRAMEWORK_URL" "$FW" "$FRAMEWORK_SHA256"
 fetch "$ORG_JSON_URL" "$JSON_JAR" "$ORG_JSON_SHA256"
 
+# Shizuku API/provider jars are required to compile the Shizuku/Root backend
+# classes in src/ (production sources reference rikka.shizuku.* and
+# moe.shizuku.api.BinderContainer). Pure-JVM tests never load them.
+SHIZUKU="$ROOT/libs/shizuku"
+if [ ! -f "$SHIZUKU/api.jar" ] || [ ! -f "$SHIZUKU/provider.jar" ] \
+        || [ ! -f "$SHIZUKU/Android.bp" ]; then
+    "$ROOT/tools/fetch-shizuku.sh"
+fi
+SHIZUKU_CP="$SHIZUKU/api.jar:$SHIZUKU/provider.jar"
+
 rm -rf "$WORK"
 mkdir -p "$WORK/gen" "$WORK/gen-aidl" "$WORK/prod-classes" "$WORK/test-classes" "$WORK/shim-classes"
 GEN="$WORK/gen"
@@ -276,13 +288,13 @@ fi
 echo "Compiling production sources..."
 find "$ROOT/src" "$GEN" "$WORK/gen-aidl" -name '*.java' | sort > "$WORK/prod-sources.txt"
 "$JAVAC" -source 17 -target 17 -Xlint:-options -nowarn -encoding UTF-8 \
-    -classpath "$FW:$JSON_JAR" \
+    -classpath "$FW:$JSON_JAR:$SHIZUKU_CP" \
     -d "$WORK/prod-classes" @"$WORK/prod-sources.txt"
 
 echo "Compiling tests..."
 find "$ROOT/tests/com" -name '*.java' | sort > "$WORK/test-sources.txt"
 "$JAVAC" -source 17 -target 17 -Xlint:-options -nowarn -encoding UTF-8 \
-    -classpath "$WORK/prod-classes:$FW:$JSON_JAR" \
+    -classpath "$WORK/prod-classes:$FW:$JSON_JAR:$SHIZUKU_CP" \
     -d "$WORK/test-classes" @"$WORK/test-sources.txt"
 
 # Test-only Android runtime shim (android.util.Log); compiled standalone without

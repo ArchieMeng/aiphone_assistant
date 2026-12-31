@@ -46,6 +46,14 @@ aiphone_android_app {
 
     resource_dirs: ["res"],
 
+    // Shizuku API + provider jars (pinned 13.1.5, fetched by
+    // tools/fetch-shizuku.sh; libs/shizuku/Android.bp defines the modules).
+    // Both the system build and the standalone build include them.
+    static_libs: [
+        "aiphone-shizuku-api",
+        "aiphone-shizuku-provider",
+    ],
+
     // Privileged system app
     privileged: true,
 

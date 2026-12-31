@@ -21,9 +21,11 @@ import android.graphics.Bitmap;
 /**
  * App-side seam over whichever privileged transport is active (WP2 Step 2.1).
  *
- * <p>Step 2.1 ships only the in-process {@link LocalPrivilegedBackend} for
- * System mode; Step 2.2 adds Shizuku/Root backends behind this same interface.
- * {@code AIPhoneAssistantService} only talks to this interface, so the service
+ * <p>Implementations: in-process {@link LocalPrivilegedBackend} (System mode),
+ * {@link ShizukuBackend} (Shizuku/Sui user service) and {@link RootBackend}
+ * (root {@code app_process} worker), plus {@link UnavailablePrivilegedBackend}.
+ * {@link PrivilegedBackendManager} selects one and hands
+ * {@code AIPhoneAssistantService} a stable delegating facade, so the service
  * loop is independent of where privileged operations actually execute.
  */
 public interface PrivilegedBackend {

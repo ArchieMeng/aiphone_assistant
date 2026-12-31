@@ -140,4 +140,16 @@
     <string name="action_close">关闭</string>
     <string name="accessibility_text_service_label">AIPhoneAssistant 文本输入</string>
     <string name="accessibility_text_service_description">允许助手通过系统原生无障碍 API 向当前聚焦的输入框写入文本。</string>
+
+    <!-- 特权后端（WP2 Step 2.2） -->
+    <string name="settings_privileged_backend">特权后端</string>
+    <string name="settings_privileged_backend_refresh">刷新 / 授权后端</string>
+    <string name="settings_privileged_backend_mode">特权后端模式</string>
+    <string name="settings_privileged_backend_mode_change">更改后端模式</string>
+    <string name="settings_privileged_backend_mode_auto_label">自动（系统 → Shizuku → Root）</string>
+    <string name="settings_privileged_backend_mode_system_label">系统（进程内）</string>
+    <string name="settings_privileged_backend_mode_root_label">Root（su）</string>
+    <string name="toast_backend_refreshing">正在刷新特权后端…</string>
+    <string name="toast_backend_stop_first">请先停止助手再刷新后端</string>
+    <string name="toast_backend_mode_saved">后端模式已保存，将在下一个任务生效</string>
 </resources>

@@ -21,12 +21,20 @@
      - No android:process="system": that would load the app's components into
        the system_server process, where any app crash soft-reboots the device.
        The app runs in its own process; sharedUserId below still maps it to
-       the system_app SELinux domain.
+       the system_app SELinux domain in the system build. The standalone
+       variant (tools/build-apk.sh BUILD_MODE=standalone) strips sharedUserId
+       so the same components install as a normal app using the Shizuku/Root
+       privileged transports below.
      - No android:persistent: the service is started explicitly by
        SettingsActivity / BootReceiver once the user enables it.
      - ScreenCaptureService / InputInjectionService / LLMClientService are
        plain helper classes instantiated by AIPhoneAssistantService, so they
        must NOT be declared as <service> components here.
+     - The WP2 Step 2.2 providers (ShizukuProvider, PrivilegedBridgeProvider)
+       are required in both variants: Shizuku delivers its binder through
+       ShizukuProvider, and the root app_process worker registers its binder
+       through PrivilegedBridgeProvider. Both are protected by
+       INTERACT_ACROSS_USERS_FULL (held by root/shell/system, not normal apps).
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.android.aiphoneassistant"
@@ -57,6 +65,10 @@
          packages this app can see by default (Android 11+ package visibility).
          Normal permission; a privileged preinstall gets it without a prompt. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- Shizuku client permission (from the Shizuku provider AAR manifest).
+         Required when the Shizuku manager app delivers its binder to the
+         ShizukuProvider below; harmless when Shizuku is not installed. -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <application
         android:name=".AIPhoneAssistantApplication"
@@ -76,6 +88,37 @@
         <!-- Qualcomm FastRPC, needed by the optional NPU (QNN/CDSP) backend -->
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />
         <uses-native-library android:name="libadsprpc.so" android:required="false" />
+
+        <!-- Shizuku client support (WP2 Step 2.2): the Shizuku/Sui server
+             (shell or root) delivers its binder by calling this provider.
+             The authority is hard-coded (no ${applicationId}) so standalone
+             aapt2 and Soong builds agree; the package is always
+             com.android.aiphoneassistant. Do not enable multiprocess. -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="com.android.aiphoneassistant.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- Root transport bridge (WP2 Step 2.2): RootWorkerMain (root
+             app_process) registers its IPrivilegedWorker binder here. Only
+             root/shell/system identities hold INTERACT_ACROSS_USERS_FULL. -->
+        <provider
+            android:name=".PrivilegedBridgeProvider"
+            android:authorities="com.android.aiphoneassistant.privileged"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- Note: PrivilegedWorkerService is a Shizuku UserService. Shizuku
+             loads it directly from the APK as an IPrivilegedWorker.Stub
+             (IBinder) inside its own app_process; it is not an Android
+             Service component, so it is intentionally not declared here. -->
+        <meta-data
+            android:name="moe.shizuku.client.V3_SUPPORT"
+            android:value="true" />
 
         <!-- Main service: screen capture + LLM + input injection -->
         <service
