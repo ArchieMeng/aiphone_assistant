@@ -40,7 +40,9 @@ soong_config_module_type {
 aiphone_android_app {
     name: "AIPhoneAssistant",
 
-    srcs: ["src/**/*.java"],
+    // IPrivilegedWorker/CaptureResult .aidl files are compiled by Soong; the
+    // generated Java sources are added to the app's compile inputs.
+    srcs: ["src/**/*.java", "src/**/*.aidl"],
 
     resource_dirs: ["res"],
 

@@ -15,6 +15,10 @@
 #      available a compile-only R.java is derived from the R.* references in
 #      src/ so the harness stays runnable with only a JDK. Tests never execute
 #      resource code, so both paths are behavior-neutral for the tested logic.
+#   2b. Compiles src/**/*.aidl with aidl (same contract as the APK build) so the
+#      generated IPrivilegedWorker/CaptureResult classes are available to the
+#      production compile. aidl is resolved from BUILD_TOOLS/ANDROID_HOME, an
+#      enclosing AOSP tree's out/host/linux-x86/bin, or PATH.
 #   3. Compiles every production source with javac (source/target 17) against
 #      the hidden-API jar + org.json, then compiles tests/com against the
 #      produced classes and a tiny test-only android.util.Log shim
@@ -28,7 +32,7 @@
 #   JAVAC        javac binary (default: $JAVA_HOME/bin/javac, else javac on PATH,
 #                else auto-detected JDK 21/25/17 under /usr/lib/jvm)
 #   JAVA         java binary (default: sibling of $JAVAC)
-#   BUILD_TOOLS  dir containing aapt2 (optional, same variable as build-apk.sh)
+#   BUILD_TOOLS  dir containing aapt2/aidl (optional, same variable as build-apk.sh)
 #   ANDROID_HOME / ANDROID_SDK_ROOT  used to locate aapt2 (optional)
 #
 # Outputs: out/tests/ (ignored by git)
@@ -159,6 +163,39 @@ if command -v aapt2 >/dev/null 2>&1; then
     AAPT2_CANDIDATES+=("$(command -v aapt2)")
 fi
 
+# --- aidl discovery (required: production sources include AIDL-generated classes) ---
+AIDL_CANDIDATES=()
+add_aidl_sdk() {
+    local sdk="$1" v
+    [ -d "$sdk/build-tools" ] || return 0
+    while IFS= read -r v; do
+        [ -n "$v" ] && AIDL_CANDIDATES+=("$sdk/build-tools/$v/aidl")
+    done < <(ls "$sdk/build-tools" 2>/dev/null | sort -Vr)
+}
+[ -n "${BUILD_TOOLS:-}" ] && AIDL_CANDIDATES+=("$BUILD_TOOLS/aidl")
+[ -n "${ANDROID_HOME:-}" ] && add_aidl_sdk "$ANDROID_HOME"
+[ -n "${ANDROID_SDK_ROOT:-}" ] && add_aidl_sdk "$ANDROID_SDK_ROOT"
+[ -d "$HOME/Android/Sdk" ] && add_aidl_sdk "$HOME/Android/Sdk"
+d="$ROOT"
+for _ in 1 2 3 4 5 6; do
+    d="$(dirname "$d")"
+    [ -x "$d/out/host/linux-x86/bin/aidl" ] && AIDL_CANDIDATES+=("$d/out/host/linux-x86/bin/aidl")
+done
+if command -v aidl >/dev/null 2>&1; then
+    AIDL_CANDIDATES+=("$(command -v aidl)")
+fi
+AIDL=""
+for cand in ${AIDL_CANDIDATES[@]+"${AIDL_CANDIDATES[@]}"}; do
+    if [ -x "$cand" ]; then
+        AIDL="$cand"
+        break
+    fi
+done
+[ -n "$AIDL" ] || {
+    echo "Missing aidl compiler (set BUILD_TOOLS to platform build-tools or add aidl to PATH)" >&2
+    exit 1
+}
+
 gen_r_aapt2() {
     local aapt2
     for aapt2 in ${AAPT2_CANDIDATES[@]+"${AAPT2_CANDIDATES[@]}"}; do
@@ -222,15 +259,22 @@ fetch "$FRAMEWORK_URL" "$FW" "$FRAMEWORK_SHA256"
 fetch "$ORG_JSON_URL" "$JSON_JAR" "$ORG_JSON_SHA256"
 
 rm -rf "$WORK"
-mkdir -p "$WORK/gen" "$WORK/prod-classes" "$WORK/test-classes" "$WORK/shim-classes"
+mkdir -p "$WORK/gen" "$WORK/gen-aidl" "$WORK/prod-classes" "$WORK/test-classes" "$WORK/shim-classes"
 GEN="$WORK/gen"
 
 if ! gen_r_aapt2; then
     gen_r_fallback
 fi
 
+echo "Compiling AIDL sources..."
+find "$ROOT/src" -name '*.aidl' | sort > "$WORK/aidl-sources.txt"
+mapfile -t AIDL_SOURCES < "$WORK/aidl-sources.txt"
+if [ "${#AIDL_SOURCES[@]}" -gt 0 ]; then
+    "$AIDL" --lang=java -I "$ROOT/src" -o "$WORK/gen-aidl" "${AIDL_SOURCES[@]}"
+fi
+
 echo "Compiling production sources..."
-find "$ROOT/src" "$GEN" -name '*.java' | sort > "$WORK/prod-sources.txt"
+find "$ROOT/src" "$GEN" "$WORK/gen-aidl" -name '*.java' | sort > "$WORK/prod-sources.txt"
 "$JAVAC" -source 17 -target 17 -Xlint:-options -nowarn -encoding UTF-8 \
     -classpath "$FW:$JSON_JAR" \
     -d "$WORK/prod-classes" @"$WORK/prod-sources.txt"

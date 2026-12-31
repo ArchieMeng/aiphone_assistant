@@ -4,6 +4,8 @@
 # Builds a platform-signed AIPhoneAssistant.apk from this repo using only:
 #   - JDK 17+ (JDK 25+ and build-tools >= 37 with WITH_LITERTLM=1: LiteRT-LM 0.21.0 ships Java 25 bytecode)
 #   - Android SDK build-tools >= 35 (>= 37 for WITH_LITERTLM=1) (aapt2, d8, zipalign, apksigner)
+#   - AIDL compiler (`aidl`, e.g. the platform build-tools; resolved from
+#     BUILD_TOOLS or PATH) for the IPrivilegedWorker/CaptureResult contract
 #   - a pinned framework jar WITH hidden APIs (downloaded, sha256-checked)
 #   - the public AOSP *test* platform key (downloaded, sha256-checked)
 #   - optionally, the LiteRT-LM on-device LLM runtime + Kotlin/gson jars
@@ -56,7 +58,7 @@ tool() {  # tool <name>: from BUILD_TOOLS, else PATH
     elif command -v "$1" >/dev/null; then command -v "$1"
     else echo "Missing tool: $1 (set BUILD_TOOLS or ANDROID_HOME)" >&2; exit 1; fi
 }
-AAPT2="$(tool aapt2)"; D8="$(tool d8)"; ZIPALIGN="$(tool zipalign)"; APKSIGNER="$(tool apksigner)"
+AAPT2="$(tool aapt2)"; AIDL="$(tool aidl)"; D8="$(tool d8)"; ZIPALIGN="$(tool zipalign)"; APKSIGNER="$(tool apksigner)"
 command -v "$JAVAC" >/dev/null || { echo "Missing javac (JDK 17+)" >&2; exit 1; }
 command -v zip >/dev/null || { echo "Missing zip" >&2; exit 1; }
 
@@ -79,12 +81,34 @@ LIB_JARS=()
 LITERTLM="$ROOT/libs/litertlm"
 if [ "$WITH_LITERTLM" = 1 ]; then
     JAVAC_MAJOR="$("$JAVAC" -version 2>&1 | sed -E 's/^javac ([0-9]+).*/\1/')"
-    if [ "${JAVAC_MAJOR:-0}" -lt 25 ] 2>/dev/null && [ -z "$JAVAC_EXPLICIT" ] \
-            && [ -x /usr/lib/jvm/java-25-openjdk-amd64/bin/javac ]; then
-        export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64
-        export PATH="$JAVA_HOME/bin:$PATH"
-        JAVAC="$JAVA_HOME/bin/javac"
-        JAVAC_MAJOR="$("$JAVAC" -version 2>&1 | sed -E 's/^javac ([0-9]+).*/\1/')"
+    if [ "${JAVAC_MAJOR:-0}" -lt 25 ] 2>/dev/null && [ -z "$JAVAC_EXPLICIT" ]; then
+        # Auto-fallback to an installed JDK 25+ when JAVAC was not set
+        # explicitly. Hosts differ: some install java-25-openjdk without the
+        # -amd64 suffix, others expose it only through JAVA_HOME. Prepending
+        # the chosen JDK's bin to PATH also makes the d8/apksigner wrappers
+        # (which call bare `java`) run on JDK 25.
+        JDK25_CANDIDATES=()
+        [ -n "${JAVA_HOME:-}" ] && JDK25_CANDIDATES+=("$JAVA_HOME/bin/javac")
+        JDK25_CANDIDATES+=(
+            /usr/lib/jvm/java-25-openjdk/bin/javac
+            /usr/lib/jvm/java-25-openjdk-amd64/bin/javac
+        )
+        if [ -d /usr/lib/jvm ]; then
+            while IFS= read -r cand; do
+                JDK25_CANDIDATES+=("$cand")
+            done < <(ls -d /usr/lib/jvm/java-2[5-9]*/bin/javac 2>/dev/null | sort -V || true)
+        fi
+        for cand in "${JDK25_CANDIDATES[@]}"; do
+            [ -x "$cand" ] || continue
+            major="$("$cand" -version 2>&1 | sed -E 's/^javac ([0-9]+).*/\1/')"
+            if [ "${major:-0}" -ge 25 ] 2>/dev/null; then
+                export JAVA_HOME="$(dirname "$(dirname "$cand")")"
+                export PATH="$JAVA_HOME/bin:$PATH"
+                JAVAC="$cand"
+                JAVAC_MAJOR="$major"
+                break
+            fi
+        done
     fi
     if [ "${JAVAC_MAJOR:-0}" -lt 25 ] 2>/dev/null; then
         echo "WITH_LITERTLM=1 needs JDK 25+ (LiteRT-LM 0.21.0 ships Java 25 bytecode, class version 69) and Android SDK build-tools >= 37; found: $("$JAVAC" -version 2>&1)" >&2
@@ -104,7 +128,7 @@ fi
 CLASSPATH="$FW"
 for jar in "${LIB_JARS[@]}"; do CLASSPATH="$CLASSPATH:$jar"; done
 
-rm -rf "$WORK"; mkdir -p "$WORK"/{gen,classes,dex,lib/arm64-v8a}
+rm -rf "$WORK"; mkdir -p "$WORK"/{gen,gen-aidl,classes,dex,lib/arm64-v8a}
 cd "$ROOT"
 
 # 1. Resources: build the APK from the aapt2 link OUTPUT (see AGENTS.md; reusing
@@ -124,19 +148,26 @@ fi
     --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
     --java "$WORK/gen" "$WORK/res.zip"
 
-# 2. Java -> classes (hidden APIs come from the pinned framework jar).
-find "${SRC_DIRS[@]}" "$WORK/gen" -name '*.java' > "$WORK/sources.txt"
+# 2. AIDL -> Java (IPrivilegedWorker / CaptureResult contract).
+mapfile -t AIDL_SOURCES < <(find "$ROOT/src" -name '*.aidl' | sort)
+if [ "${#AIDL_SOURCES[@]}" -gt 0 ]; then
+    "$AIDL" --lang=java -I "$ROOT/src" -o "$WORK/gen-aidl" "${AIDL_SOURCES[@]}"
+fi
+
+# 3. Java -> classes (hidden APIs come from the pinned framework jar; AIDL
+#    generated sources live under $WORK/gen-aidl).
+find "${SRC_DIRS[@]}" "$WORK/gen" "$WORK/gen-aidl" -name '*.java' > "$WORK/sources.txt"
 "$JAVAC" -source 17 -target 17 -Xlint:-options -nowarn -encoding UTF-8 \
     -classpath "$CLASSPATH" -d "$WORK/classes" @"$WORK/sources.txt"
 
-# 3. Dex (app classes + any LiteRT-LM/Kotlin jars; d8 emits classes2.dex...
+# 4. Dex (app classes + any LiteRT-LM/Kotlin jars; d8 emits classes2.dex...
 #    as needed - native multidex at min-api 34).
 find "$WORK/classes" -name '*.class' > "$WORK/classlist.txt"
 "$D8" --release --min-api 34 --lib "$FW" --output "$WORK/dex" \
     --map-diagnostics warning none \
     @"$WORK/classlist.txt" ${LIB_JARS[@]+"${LIB_JARS[@]}"}
 
-# 4. Assemble, align, sign. The JNI lib (if any) is stored uncompressed and
+# 5. Assemble, align, sign. The JNI lib (if any) is stored uncompressed and
 #    page-aligned (extractNativeLibs="false" in the manifest).
 cp "$WORK/full-res.apk" "$WORK/final.apk"
 zip -q -j "$WORK/final.apk" "$WORK"/dex/classes*.dex

@@ -26,12 +26,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.LauncherApps;
 import android.graphics.Bitmap;
-import android.graphics.PixelFormat;
 import android.graphics.PointF;
-import android.hardware.display.DisplayManager;
-import android.hardware.display.VirtualDisplay;
-import android.media.Image;
-import android.media.ImageReader;
 import android.net.Uri;
 import android.os.Binder;
 import android.os.Handler;
@@ -43,7 +38,6 @@ import android.view.Display;
 import android.view.KeyEvent;
 import android.widget.Toast;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -146,13 +140,9 @@ public class AIPhoneAssistantService extends Service {
     private Handler mCaptureHandler;
     private Handler mMainHandler;
 
-    // Screen capture components (fallback path only)
-    private ImageReader mImageReader;
-    private VirtualDisplay mVirtualDisplay;
-
     // Subsystems
-    private ScreenCaptureService mScreenCaptureService;
-    private InputInjectionService mInputInjectionService;
+    /** Privileged operations (capture, input injection, UI tree) for this process. */
+    private PrivilegedBackend mBackend;
     private LLMClientService mLLMClientService;
     private FrameChangeDetector mFrameDetector;
     private OverlayController mOverlayController;
@@ -206,8 +196,7 @@ public class AIPhoneAssistantService extends Service {
         mCaptureThread.start();
         mCaptureHandler = new Handler(mCaptureThread.getLooper());
 
-        mScreenCaptureService = new ScreenCaptureService(this);
-        mInputInjectionService = new InputInjectionService(this);
+        mBackend = PrivilegedBackendManager.create(this);
         mLLMClientService = new LLMClientService(this);
         mFrameDetector = new FrameChangeDetector();
         mOverlayController = new OverlayController(this, mMainHandler);
@@ -244,7 +233,7 @@ public class AIPhoneAssistantService extends Service {
         if (mIsRunning.compareAndSet(false, true)) {
             mLastEscalationAtMs = System.currentTimeMillis();
             mForcedReanalyses = 0;
-            mCaptureHandler.post(() -> mScreenCaptureService.initialize());
+            mCaptureHandler.post(mBackend::initialize);
             mCaptureHandler.post(mCaptureRunnable);
         }
         mCaptureHandler.post(this::beginExecution);
@@ -275,19 +264,13 @@ public class AIPhoneAssistantService extends Service {
         if (mCaptureHandler != null) {
             mCaptureHandler.removeCallbacksAndMessages(null);
         }
-        releaseScreenCapture();
 
         if (mLLMClientService != null) {
             mLLMClientService.cancelInFlight();
         }
-        if (mInputInjectionService != null) {
-            mInputInjectionService.setAborted(true);
-        }
-        if (mScreenCaptureService != null) {
-            mScreenCaptureService.release();
-        }
-        if (mInputInjectionService != null) {
-            mInputInjectionService.release();
+        if (mBackend != null) {
+            mBackend.setAborted(true);
+            mBackend.release();
         }
         if (mLLMClientService != null) {
             mLLMClientService.release();
@@ -349,7 +332,7 @@ public class AIPhoneAssistantService extends Service {
         mChatStore.updateConversation(mConvId, ChatStore.STATE_EXECUTING, task);
         mInterrupted = false;
         mPaused.set(false);
-        mInputInjectionService.setAborted(false);
+        mBackend.setAborted(false);
         mActionHistory.clear();
         mObservations.clear();
         mForceNextAnalysis = false;
@@ -534,8 +517,8 @@ public class AIPhoneAssistantService extends Service {
         // captureDisplay returns the screen at native resolution, so when the
         // display metrics are unknown the screenshot's own size is the
         // correct mapping target (scale = 1).
-        int screenW = mScreenCaptureService.getDisplayWidth();
-        int screenH = mScreenCaptureService.getDisplayHeight();
+        int screenW = mBackend.getDisplayWidth(Display.DEFAULT_DISPLAY);
+        int screenH = mBackend.getDisplayHeight(Display.DEFAULT_DISPLAY);
         if (screenW <= 0 || screenH <= 0) {
             screenW = screenshot.getWidth();
             screenH = screenshot.getHeight();
@@ -898,7 +881,7 @@ public class AIPhoneAssistantService extends Service {
             // capture touches while we are injecting (it covers the middle of
             // the status bar strip).
             mOverlayController.setInterruptBarTouchable(false);
-            boolean completed = mInputInjectionService.executeAction(decision.action);
+            boolean completed = mBackend.executeAction(decision.action);
             sleepQuietly(BAR_RETOUCH_DELAY_MS);
             mOverlayController.setInterruptBarTouchable(true);
 
@@ -966,7 +949,7 @@ public class AIPhoneAssistantService extends Service {
             InputInjectionService.InputAction step = steps.get(i);
             String d = describeAction(step);
             updateFgNotification(getString(R.string.notification_acting_format, d));
-            if (!mInputInjectionService.executeAction(step)) {
+            if (!mBackend.executeAction(step)) {
                 completed = false;
                 break;
             }
@@ -1023,102 +1006,20 @@ public class AIPhoneAssistantService extends Service {
     }
 
     /**
-     * Capture via the WindowManager API, falling back to the mirror
-     * VirtualDisplay + ImageReader if the primary path fails.
+     * Capture the default display through the privileged backend. The backend
+     * core holds the WindowManager capture path, the reflective Android 13..17
+     * backend selection and the mirror VirtualDisplay fallback.
      */
     private Bitmap captureScreen() {
-        // Primary: platform capture API (requires READ_FRAME_BUFFER)
+        PrivilegedBackend backend = mBackend;
+        if (backend == null) {
+            return null;
+        }
         try {
-            Bitmap screenshot = mScreenCaptureService.captureFrame();
-            if (screenshot != null) {
-                return screenshot;
-            }
+            return backend.captureFrame(Display.DEFAULT_DISPLAY);
         } catch (Exception e) {
-            Log.w(TAG, "WindowManager capture failed, trying fallback", e);
-        }
-
-        // Fallback: mirrored VirtualDisplay, created lazily on first failure
-        if (mImageReader == null) {
-            setupVirtualDisplay();
-        }
-        if (mImageReader != null) {
-            try {
-                Image image = mImageReader.acquireLatestImage();
-                if (image != null) {
-                    try {
-                        return imageToBitmap(image);
-                    } finally {
-                        image.close();
-                    }
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "ImageReader capture failed", e);
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Create a mirror VirtualDisplay feeding an ImageReader. Requires
-     * CAPTURE_VIDEO_OUTPUT (granted via the privapp-permissions XML).
-     */
-    private void setupVirtualDisplay() {
-        try {
-            DisplayManager displayManager = getSystemService(DisplayManager.class);
-            Display display = displayManager != null
-                    ? displayManager.getDisplay(Display.DEFAULT_DISPLAY) : null;
-            if (display == null) {
-                return;
-            }
-            android.graphics.Point size = new android.graphics.Point();
-            display.getRealSize(size);
-            android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
-            display.getMetrics(metrics);
-
-            mImageReader = ImageReader.newInstance(size.x, size.y, PixelFormat.RGBA_8888, 2);
-            mVirtualDisplay = displayManager.createVirtualDisplay(
-                    "AIPhoneAssistantMirror", size.x, size.y, metrics.densityDpi,
-                    mImageReader.getSurface(),
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR);
-            if (mVirtualDisplay == null) {
-                Log.w(TAG, "Failed to create mirror VirtualDisplay");
-                mImageReader.close();
-                mImageReader = null;
-            } else {
-                Log.i(TAG, "Mirror VirtualDisplay created as capture fallback");
-            }
-        } catch (SecurityException e) {
-            Log.e(TAG, "Not allowed to create mirror display - check CAPTURE_VIDEO_OUTPUT", e);
-            mImageReader = null;
-        } catch (Exception e) {
-            Log.e(TAG, "Error setting up VirtualDisplay", e);
-            mImageReader = null;
-        }
-    }
-
-    private Bitmap imageToBitmap(Image image) {
-        Image.Plane[] planes = image.getPlanes();
-        ByteBuffer buffer = planes[0].getBuffer();
-        int pixelStride = planes[0].getPixelStride();
-        int rowStride = planes[0].getRowStride();
-        int rowPadding = rowStride - pixelStride * image.getWidth();
-
-        Bitmap bitmap = Bitmap.createBitmap(
-                image.getWidth() + rowPadding / pixelStride,
-                image.getHeight(),
-                Bitmap.Config.ARGB_8888);
-        bitmap.copyPixelsFromBuffer(buffer);
-        return bitmap;
-    }
-
-    private void releaseScreenCapture() {
-        if (mVirtualDisplay != null) {
-            mVirtualDisplay.release();
-            mVirtualDisplay = null;
-        }
-        if (mImageReader != null) {
-            mImageReader.close();
-            mImageReader = null;
+            Log.w(TAG, "Screen capture failed", e);
+            return null;
         }
     }
 
@@ -1194,7 +1095,7 @@ public class AIPhoneAssistantService extends Service {
         }
         mInterrupted = true;
         mPaused.set(false);
-        mInputInjectionService.setAborted(true);
+        mBackend.setAborted(true);
         mLLMClientService.cancelInFlight();
         mOverlayController.hideConfirmDialog();
         mOverlayController.hide();
