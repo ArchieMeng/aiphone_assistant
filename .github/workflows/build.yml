@@ -17,25 +17,40 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'   # LiteRT-LM classes are Java 21 bytecode
+          java-version: '25'   # LiteRT-LM 0.21.0 ships Java 25 bytecode; remote builds also work on 21+
 
       - name: Install build-tools
-        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;35.0.0" >/dev/null
+        # WP2: LiteRT-LM 0.21.0 needs build-tools >= 37; remote-only builds work with >= 35.
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;37.0.0" >/dev/null
 
       - name: Cache pinned inputs
         uses: actions/cache@v4
         with:
           path: .cache
-          key: build-inputs-${{ hashFiles('tools/build-apk.sh', 'tools/fetch-litertlm.sh') }}
+          key: build-inputs-${{ hashFiles('tools/build-apk.sh', 'tools/fetch-litertlm.sh', 'tools/fetch-shizuku.sh', 'tools/run-tests.sh') }}
 
-      - name: Build APK (with on-device LLM backend)
+      - name: Run pure-JVM unit tests
+        run: |
+          export BUILD_TOOLS="$ANDROID_HOME/build-tools/37.0.0"
+          tools/run-tests.sh
+
+      - name: Build APK (system + on-device LiteRT-LM backend)
         run: |
           WITH_LITERTLM=1 tools/build-apk.sh
           mv out/AIPhoneAssistant.apk out/AIPhoneAssistant-litertlm.apk
           (cd out && sha256sum AIPhoneAssistant-litertlm.apk > AIPhoneAssistant-litertlm.apk.sha256)
 
-      - name: Build APK (remote API only)
+      - name: Build APK (standalone + on-device LiteRT-LM backend)
+        run: |
+          BUILD_MODE=standalone WITH_LITERTLM=1 tools/build-apk.sh
+          mv out/AIPhoneAssistant-standalone.apk out/AIPhoneAssistant-standalone-litertlm.apk
+          (cd out && sha256sum AIPhoneAssistant-standalone-litertlm.apk > AIPhoneAssistant-standalone-litertlm.apk.sha256)
+
+      - name: Build APK (system, remote API only)
         run: tools/build-apk.sh
+
+      - name: Build APK (standalone, remote API only)
+        run: BUILD_MODE=standalone tools/build-apk.sh
 
       - name: Package integrator files
         run: |
@@ -50,6 +65,10 @@ jobs:
             out/AIPhoneAssistant.apk.sha256
             out/AIPhoneAssistant-litertlm.apk
             out/AIPhoneAssistant-litertlm.apk.sha256
+            out/AIPhoneAssistant-standalone.apk
+            out/AIPhoneAssistant-standalone.apk.sha256
+            out/AIPhoneAssistant-standalone-litertlm.apk
+            out/AIPhoneAssistant-standalone-litertlm.apk.sha256
             out/aiphoneassistant-integration.tar.gz
 
       - name: Publish release
@@ -58,7 +77,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" \
-            --notes "Platform-signed with the public AOSP test key; see README (Build the APK without an AOSP tree)." \
+            --notes "Platform-signed with the public AOSP test key; see README (Build the APK without an AOSP tree). System variants are for priv-app image integration; standalone variants install as normal apps and require Shizuku or Root." \
             out/AIPhoneAssistant.apk out/AIPhoneAssistant.apk.sha256 \
             out/AIPhoneAssistant-litertlm.apk out/AIPhoneAssistant-litertlm.apk.sha256 \
+            out/AIPhoneAssistant-standalone.apk out/AIPhoneAssistant-standalone.apk.sha256 \
+            out/AIPhoneAssistant-standalone-litertlm.apk out/AIPhoneAssistant-standalone-litertlm.apk.sha256 \
             out/aiphoneassistant-integration.tar.gz
