@@ -72,6 +72,7 @@ public class SettingsActivity extends Activity {
     private TextView mPrivilegedBackendText;
     private TextView mBackendModeText;
     private TextView mOverlayPermissionText;
+    private TextView mUseUiTreeText;
     private ChatStore mStore;
 
     private LLMClientService mTestClient;
@@ -289,6 +290,15 @@ public class SettingsActivity extends Activity {
                 String.valueOf(mPrefs.getInt(LLMClientService.KEY_CAPTURE_INTERVAL,
                         LLMClientService.DEFAULT_CAPTURE_INTERVAL_MS)));
         layout.addView(createButton("Change Interval", () -> editCaptureInterval()));
+        addSpacer(layout);
+
+        // UI tree / hybrid screen understanding (WP2 Step 2.4): with the UI
+        // tree enabled, a round sends the compact accessibility node list plus
+        // a 768px screenshot and lets the model tap nodes by index.
+        mUseUiTreeText = createConfigRow(layout,
+                getString(R.string.settings_use_ui_tree), useUiTreeDisplayValue());
+        layout.addView(createButton(getString(R.string.settings_use_ui_tree_toggle),
+                this::toggleUseUiTree));
         addSpacer(layout);
 
         // Test connection
@@ -794,6 +804,21 @@ public class SettingsActivity extends Activity {
         return flat.length() <= 80 ? flat : flat.substring(0, 77) + "…";
     }
 
+    private String useUiTreeDisplayValue() {
+        boolean on = mPrefs.getBoolean(LLMClientService.KEY_USE_UI_TREE,
+                LLMClientService.DEFAULT_USE_UI_TREE);
+        return getString(on ? R.string.settings_use_ui_tree_on
+                : R.string.settings_use_ui_tree_off);
+    }
+
+    private void toggleUseUiTree() {
+        boolean current = mPrefs.getBoolean(LLMClientService.KEY_USE_UI_TREE,
+                LLMClientService.DEFAULT_USE_UI_TREE);
+        mPrefs.edit().putBoolean(LLMClientService.KEY_USE_UI_TREE, !current).apply();
+        updateDisplay();
+        Toast.makeText(this, useUiTreeDisplayValue(), Toast.LENGTH_SHORT).show();
+    }
+
     private void toggleStrongThinking() {
         boolean current = mPrefs.getBoolean(LLMClientService.KEY_STRONG_THINKING,
                 LLMClientService.DEFAULT_STRONG_THINKING);
@@ -846,6 +871,9 @@ public class SettingsActivity extends Activity {
         }
         if (mTaskHintText != null) {
             mTaskHintText.setText(taskHintDisplayValue());
+        }
+        if (mUseUiTreeText != null) {
+            mUseUiTreeText.setText(useUiTreeDisplayValue());
         }
         mApiKeyText.setText(maskApiKey(mPrefs.getString(LLMClientService.KEY_API_KEY, "")));
         mIntervalText.setText(String.valueOf(mPrefs.getInt(LLMClientService.KEY_CAPTURE_INTERVAL,

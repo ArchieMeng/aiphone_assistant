@@ -173,6 +173,12 @@
     <string name="settings_overlay_permission_grant">Grant Overlay Permission</string>
     <string name="toast_overlay_permission_open_failed">Unable to open overlay permission settings</string>
 
+    <!-- UI tree / hybrid screen understanding (WP2 Step 2.4) -->
+    <string name="settings_use_ui_tree">Use UI tree (screen understanding)</string>
+    <string name="settings_use_ui_tree_on">Enabled — UI tree + 768px screenshot</string>
+    <string name="settings_use_ui_tree_off">Disabled — screenshot only (1024px)</string>
+    <string name="settings_use_ui_tree_toggle">Toggle UI Tree</string>
+
     <!-- Local-only features: task confirm/plan, task notes, ask_user -->
     <string name="task_confirm_title_format">Confirm task: %1$s</string>
     <string name="task_confirm_plan_loading">AI is guessing your intent and plan…</string>

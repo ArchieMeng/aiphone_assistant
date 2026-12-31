@@ -173,6 +173,12 @@
     <string name="settings_overlay_permission_grant">授予悬浮窗权限</string>
     <string name="toast_overlay_permission_open_failed">无法打开悬浮窗权限设置</string>
 
+    <!-- UI 控件树 / 混合屏幕理解（WP2 Step 2.4） -->
+    <string name="settings_use_ui_tree">使用 UI 控件树（屏幕理解）</string>
+    <string name="settings_use_ui_tree_on">已启用——UI 控件树 + 768px 截图</string>
+    <string name="settings_use_ui_tree_off">已禁用——仅截图（1024px）</string>
+    <string name="settings_use_ui_tree_toggle">切换 UI 控件树</string>
+
     <!-- 本地特性：任务确认/计划、任务备注、ask_user -->
     <string name="task_confirm_title_format">确认任务：%1$s</string>
     <string name="task_confirm_plan_loading">AI 正在猜测你的意向和计划…</string>

@@ -73,6 +73,11 @@ public class LLMClientService {
     public static final String KEY_API_KEY = "api_key";
     public static final String KEY_TASK = "task";
     public static final String KEY_CAPTURE_INTERVAL = "capture_interval";
+    // WP2 Step 2.4 (hybrid screen understanding): include the compact
+    // accessibility UI tree in the prompt and let the model tap nodes by index
+    // (real-screen bounds). Default on; off = screenshot-only behavior.
+    public static final String KEY_USE_UI_TREE = "use_ui_tree";
+    public static final boolean DEFAULT_USE_UI_TREE = true;
     public static final String KEY_BACKEND = "backend";
     public static final String KEY_LOCAL_MODEL_PATH = "local_model_path";
     public static final String KEY_LOCAL_ACCEL = "local_accel";
@@ -113,12 +118,15 @@ public class LLMClientService {
     // scale factor between it and the real screen is applied to returned
     // coordinates so injections land where the model intended.
     private static final int JPEG_QUALITY = 80;
-    private static final int MAX_IMAGE_SIZE = 1024;
+    static final int MAX_IMAGE_SIZE = 1024;
+    // With a UI tree the model mostly taps node indexes, so a smaller
+    // screenshot cuts vision tokens and latency without hiding the layout.
+    static final int UI_TREE_MAX_IMAGE_SIZE = 768;
     /** Upper bound for one batch reply, so a bad reply cannot flood the UI. */
     private static final int MAX_BATCH_STEPS = 12;
     // On-device the vision encoder resizes anyway; a smaller JPEG keeps the
     // decode + preprocessing cheap.
-    private static final int LOCAL_MAX_IMAGE_SIZE = 768;
+    static final int LOCAL_MAX_IMAGE_SIZE = 768;
     private static final int NORMALIZED_COORDS = 1000;
 
     // JSON schema for constrained decoding on-device: one action object with
@@ -134,6 +142,8 @@ public class LLMClientService {
             + "\"x\":" + COORD + ",\"y\":" + COORD + ","
             + "\"endX\":" + COORD + ",\"endY\":" + COORD + ","
             + "\"deltaY\":{\"type\":\"integer\"},\"durationMs\":{\"type\":\"integer\"},"
+            + "\"node\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":"
+            + (UiTreeJson.MAX_NODES - 1) + "},"
             + "\"key\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},"
             + "\"app\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"},"
             + "\"shortcut\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},"
@@ -403,7 +413,8 @@ public class LLMClientService {
      */
     public void analyzeScreen(Bitmap screenshot, int screenW, int screenH, String task,
             List<String> recentActions, LLMCallback callback) {
-        analyzeScreen(screenshot, screenW, screenH, task, recentActions, null, false, callback);
+        analyzeScreen(screenshot, screenW, screenH, task, recentActions, null, false,
+                null, callback);
     }
 
     /**
@@ -414,6 +425,25 @@ public class LLMClientService {
     public void analyzeScreen(Bitmap screenshot, int screenW, int screenH, String task,
             List<String> recentActions, List<String> observations, boolean preferStrong,
             LLMCallback callback) {
+        analyzeScreen(screenshot, screenW, screenH, task, recentActions, observations,
+                preferStrong, null, callback);
+    }
+
+    /**
+     * Like the 8-argument overload, but also accepts the compact UI-tree JSON
+     * returned by {@code PrivilegedBackend.dumpUiTree()}.
+     *
+     * <p>WP2 Step 2.4 (hybrid screen understanding): when a non-empty UI tree
+     * is supplied (and {@link #KEY_USE_UI_TREE} is enabled), the prompt gets a
+     * compact node list with real-screen bounds, the remote screenshot is
+     * downscaled to {@link #UI_TREE_MAX_IMAGE_SIZE} instead of
+     * {@link #MAX_IMAGE_SIZE}, and replies may address nodes via
+     * {@code {"action":"tap","node":N}}. A null/empty/invalid tree or the
+     * setting being off is byte-for-byte the old screenshot-only path.
+     */
+    public void analyzeScreen(Bitmap screenshot, int screenW, int screenH, String task,
+            List<String> recentActions, List<String> observations, boolean preferStrong,
+            String uiTreeJson, LLMCallback callback) {
         SharedPreferences prefs = getPrefs(mContext);
         String endpoint = prefs.getString(KEY_ENDPOINT, "").trim();
         String apiKey = prefs.getString(KEY_API_KEY, "").trim();
@@ -444,6 +474,10 @@ public class LLMClientService {
         String modelPath = localModelPath(mContext);
         String accel = localAccel(mContext);
         String taskHint = prefs.getString(KEY_TASK_HINT, "").trim();
+        // Double gate: the caller already checks the preference before dumping
+        // the tree; honour the setting here as well for direct callers.
+        final String uiTreeInput = prefs.getBoolean(KEY_USE_UI_TREE, DEFAULT_USE_UI_TREE)
+                ? uiTreeJson : null;
 
         if ((!local && endpoint.isEmpty()) || task == null || task.trim().isEmpty()) {
             if (callback != null) {
@@ -464,21 +498,37 @@ public class LLMClientService {
         // A dedicated thread per request: a hung gateway response must never
         // block later analysis rounds (the single-thread executor would).
         Thread t = new Thread(() -> {
+            long roundStartMs = android.os.SystemClock.elapsedRealtime();
             try {
+                UiTreePrompt tree = UiTreePrompt.parse(uiTreeInput);
+                boolean hasUiTree = tree.hasNodes();
                 Bitmap scaled = scaleBitmap(screenshot,
-                        localBackend ? LOCAL_MAX_IMAGE_SIZE : MAX_IMAGE_SIZE);
+                        chooseMaxImageSize(localBackend, hasUiTree));
+                int imageW = scaled.getWidth();
+                int imageH = scaled.getHeight();
                 // Gemma grounds in Gemini-style coordinates normalized to
                 // 0-1000 regardless of the image size (asking for pixels
                 // still yields 0-1000 values), so the local prompt asks for
                 // that space and replies are rescaled from 1000x1000.
-                int coordW = localBackend ? NORMALIZED_COORDS : scaled.getWidth();
-                int coordH = localBackend ? NORMALIZED_COORDS : scaled.getHeight();
+                int coordW = localBackend ? NORMALIZED_COORDS : imageW;
+                int coordH = localBackend ? NORMALIZED_COORDS : imageH;
                 // Static instructions are the cacheable system message; the
                 // per-round task/history/observations are the user message.
-                String instructions = buildInstructions(localBackend, escalatedRound);
-                String prompt = buildUserPrompt(task, taskHint, scaled.getWidth(),
-                        scaled.getHeight(), recentActions, observations);
+                String instructions = buildInstructions(localBackend, escalatedRound,
+                        hasUiTree);
+                String prompt = buildUserPrompt(task, taskHint, imageW, imageH,
+                        recentActions, observations, tree);
+                int promptChars = instructions.length() + prompt.length();
+                // Latency/token proxies for logcat: prompt size, UI-tree node
+                // counts and the image dimensions the model actually sees.
+                Log.i(TAG, "Round prep: image=" + imageW + "x" + imageH
+                        + ", uiTreeNodes=" + tree.promptNodeCount()
+                        + (hasUiTree ? "/" + tree.parsedNodeCount() : "")
+                        + ", promptChars=" + promptChars
+                        + ", prepMs=" + (android.os.SystemClock.elapsedRealtime()
+                                - roundStartMs));
                 String response;
+                long llmStartMs = android.os.SystemClock.elapsedRealtime();
                 if (localBackend) {
                     requireLocal();
                     response = mLocal.generate(modelPath, accel,
@@ -490,14 +540,24 @@ public class LLMClientService {
                             + (escalatedRound ? " (strong, escalated)" : " (fast)")
                             + ", backend=" + (localBackend ? "local" : "remote")
                             + ", thinking=" + (thinkingSuppressed ? "off" : "on")
-                            + ", prompt chars=" + (instructions.length() + prompt.length()));
+                            + ", prompt chars=" + promptChars
+                            + ", image=" + imageW + "x" + imageH
+                            + ", uiTreeNodes=" + tree.promptNodeCount());
                     String imageBase64 = Base64.encodeToString(bitmapToJpeg(scaled),
                             Base64.NO_WRAP);
                     response = sendToLLM(endpoint, apiKey, model, instructions, prompt,
                             imageBase64, disableThinking, allowThinking);
                 }
+                long nowMs = android.os.SystemClock.elapsedRealtime();
+                long llmMs = nowMs - llmStartMs;
                 LLMDecision parsed = parseDecision(response, screenW, screenH,
-                        coordW, coordH);
+                        coordW, coordH, tree);
+                Log.i(TAG, "Round done: totalMs=" + (nowMs - roundStartMs)
+                        + ", llmMs=" + llmMs
+                        + ", uiTreeNodes=" + tree.promptNodeCount()
+                        + ", promptChars=" + promptChars
+                        + ", image=" + imageW + "x" + imageH
+                        + ", action=" + parsed.kind);
                 // The prompt history must be in the model's coordinate space,
                 // or it copies screen-pixel values back as 0-1000 coordinates.
                 // The constrained reply is exactly the action JSON.
@@ -644,7 +704,8 @@ public class LLMClientService {
      * a screen-action model that "thinks" for thousands of tokens turns every
      * 2-second step into a 10-30 second step for zero accuracy gain.
      */
-    private String buildInstructions(boolean normalizedCoords, boolean strong) {
+    static String buildInstructions(boolean normalizedCoords, boolean strong,
+            boolean hasUiTree) {
         StringBuilder p = new StringBuilder();
         if (strong) {
             // Escalation rounds may think: the fast policy is stuck, and a
@@ -703,8 +764,21 @@ public class LLMClientService {
                 .append(normalizedCoords
                         ? "Coordinates are normalized to 0-" + NORMALIZED_COORDS
                                 + " on both axes (0,0 top-left). "
-                        : "Coordinates are image pixels. ")
-                .append("Rules: act on what the screen shows - do not ask the user about ")
+                        : "Coordinates are image pixels. ");
+        if (hasUiTree) {
+            // WP2 Step 2.4: the UI tree is printed after the task with a [N]
+            // index per node and real-screen bounds, so node taps skip image
+            // scaling entirely and land on the control center.
+            p.append("UI TREE: a compact list of on-screen controls (text, class, ")
+                    .append("real screen pixel bounds and a [N] index) is included after ")
+                    .append("the task. When it is present, PREFER node-index actions: ")
+                    .append("{\"action\":\"tap\",\"node\":N} (also long_press / ")
+                    .append("double_tap with \"node\", and tap-like batch steps). ")
+                    .append("Node bounds are REAL screen pixels and are used as-is with no ")
+                    .append("image scaling. Fall back to x/y image pixels only when no ")
+                    .append("listed node matches (x/y are scaled back automatically). ");
+        }
+        p.append("Rules: act on what the screen shows - do not ask the user about ")
                 .append("obvious next steps. Use ask_user only when a wrong guess would waste ")
                 .append("work (wrong app/account/video, unclear goal). ")
                 .append("tap only visible controls; never repeat a failed action; ")
@@ -722,8 +796,8 @@ public class LLMClientService {
      * instructions: it changes every round and therefore cannot be served from
      * the provider's prompt cache.
      */
-    private String buildUserPrompt(String task, String taskHint, int imageWidth, int imageHeight,
-            List<String> recentActions, List<String> observations) {
+    static String buildUserPrompt(String task, String taskHint, int imageWidth, int imageHeight,
+            List<String> recentActions, List<String> observations, UiTreePrompt tree) {
         StringBuilder p = new StringBuilder();
         p.append("Screenshot: ").append(imageWidth).append("x").append(imageHeight)
                 .append(" px. Task: \"").append(task).append("\"\n");
@@ -743,8 +817,24 @@ public class LLMClientService {
                 p.append("- ").append(observation).append('\n');
             }
         }
+        String treeSection = tree == null ? "" : tree.toPromptSection();
+        if (!treeSection.isEmpty()) {
+            p.append(treeSection).append('\n');
+        }
         p.append("Next action JSON:");
         return p.toString();
+    }
+
+    /**
+     * Screenshot downscale bound for one round: on-device stays at 768; remote
+     * drops to 768 when a UI tree is provided (node taps do not need the extra
+     * vision tokens) and keeps 1024 for the screenshot-only path.
+     */
+    static int chooseMaxImageSize(boolean localBackend, boolean hasUiTree) {
+        if (localBackend) {
+            return LOCAL_MAX_IMAGE_SIZE;
+        }
+        return hasUiTree ? UI_TREE_MAX_IMAGE_SIZE : MAX_IMAGE_SIZE;
     }
 
     /** Downscale so the largest dimension is at most {@code maxSize}. */
@@ -987,54 +1077,75 @@ public class LLMClientService {
     }
 
     /**
-     * Parse one gesture step of a batch reply. Only injection actions are
-     * accepted (device actions like open_uri need a fresh screenshot first).
-     * Returns null for anything unknown so the caller can skip it.
+     * Parse one gesture step of a batch reply and resolve it to REAL screen
+     * coordinates. Only injection actions are accepted (device actions like
+     * open_uri need a fresh screenshot first). Tap-like steps accept the
+     * optional UI-tree {@code "node"} index (WP2 Step 2.4) with x/y fallback.
+     * Returns null for anything unknown or unusable so the caller can skip it.
      */
-    private InputInjectionService.InputAction parseBatchStep(JSONObject step) {
+    private InputInjectionService.InputAction parseBatchStep(JSONObject step,
+            UiTreePrompt tree, float sx, float sy) {
         if (step == null) {
             return null;
         }
         String t = step.optString("action", "").trim().toLowerCase();
         switch (t) {
             case "tap":
-            case "click":
-                if (!step.has("x") || !step.has("y")) {
+            case "click": {
+                UiTreePrompt.ResolvedPoint point = UiTreePrompt.resolvePoint(tree, step, sx, sy);
+                if (point == null) {
+                    Log.w(TAG, "Batch tap has no usable node/x/y, skipping");
                     return null;
                 }
-                return InputInjectionService.InputAction.tap(
-                        (float) step.optDouble("x"), (float) step.optDouble("y"));
-            case "swipe":
-                if (!step.has("x") || !step.has("y")
-                        || !step.has("endX") || !step.has("endY")) {
+                logNodeResolution("Batch tap", point);
+                return InputInjectionService.InputAction.tap(point.x, point.y);
+            }
+            case "swipe": {
+                Double x = UiTreePrompt.number(step, "x");
+                Double y = UiTreePrompt.number(step, "y");
+                Double endX = UiTreePrompt.number(step, "endX");
+                Double endY = UiTreePrompt.number(step, "endY");
+                if (x == null || y == null || endX == null || endY == null) {
                     return null;
                 }
                 return InputInjectionService.InputAction.swipe(
-                        (float) step.optDouble("x"), (float) step.optDouble("y"),
-                        (float) step.optDouble("endX"), (float) step.optDouble("endY"),
+                        (float) (x * sx), (float) (y * sy),
+                        (float) (endX * sx), (float) (endY * sy),
                         clampMs(step.optLong("durationMs", 300)));
-            case "drag":
-                if (!step.has("x") || !step.has("y")
-                        || !step.has("endX") || !step.has("endY")) {
+            }
+            case "drag": {
+                Double x = UiTreePrompt.number(step, "x");
+                Double y = UiTreePrompt.number(step, "y");
+                Double endX = UiTreePrompt.number(step, "endX");
+                Double endY = UiTreePrompt.number(step, "endY");
+                if (x == null || y == null || endX == null || endY == null) {
                     return null;
                 }
                 return InputInjectionService.InputAction.drag(
-                        (float) step.optDouble("x"), (float) step.optDouble("y"),
-                        (float) step.optDouble("endX"), (float) step.optDouble("endY"),
+                        (float) (x * sx), (float) (y * sy),
+                        (float) (endX * sx), (float) (endY * sy),
                         step.optLong("durationMs", 700));
-            case "long_press":
-                if (!step.has("x") || !step.has("y")) {
+            }
+            case "long_press": {
+                UiTreePrompt.ResolvedPoint point = UiTreePrompt.resolvePoint(tree, step, sx, sy);
+                if (point == null) {
+                    Log.w(TAG, "Batch long_press has no usable node/x/y, skipping");
                     return null;
                 }
+                logNodeResolution("Batch long_press", point);
                 return InputInjectionService.InputAction.longPress(
-                        (float) step.optDouble("x"), (float) step.optDouble("y"),
+                        point.x, point.y,
                         clampMs(step.optLong("durationMs", 800)));
-            case "double_tap":
-                if (!step.has("x") || !step.has("y")) {
+            }
+            case "double_tap": {
+                UiTreePrompt.ResolvedPoint point = UiTreePrompt.resolvePoint(tree, step, sx, sy);
+                if (point == null) {
+                    Log.w(TAG, "Batch double_tap has no usable node/x/y, skipping");
                     return null;
                 }
-                return InputInjectionService.InputAction.doubleTap(
-                        (float) step.optDouble("x"), (float) step.optDouble("y"));
+                logNodeResolution("Batch double_tap", point);
+                return InputInjectionService.InputAction.doubleTap(point.x, point.y);
+            }
             case "key_press": {
                 int keyCode = InputInjectionService.keyNameToKeyCode(
                         step.optString("key", ""));
@@ -1048,12 +1159,15 @@ public class LLMClientService {
                         ? null : InputInjectionService.InputAction.textInput(text);
             }
             case "scroll": {
-                if (!step.has("x") || !step.has("y")) {
+                Double x = UiTreePrompt.number(step, "x");
+                Double y = UiTreePrompt.number(step, "y");
+                if (x == null || y == null) {
                     return null;
                 }
+                Double deltaY = UiTreePrompt.number(step, "deltaY");
+                float delta = (float) ((deltaY == null ? 500d : deltaY) * sy);
                 return InputInjectionService.InputAction.scroll(
-                        (float) step.optDouble("x"), (float) step.optDouble("y"),
-                        (float) step.optDouble("deltaY", 500));
+                        (float) (x * sx), (float) (y * sy), delta);
             }
             case "wait":
                 return InputInjectionService.InputAction.waitAction(
@@ -1139,7 +1253,7 @@ public class LLMClientService {
      * yield {@code none} — never a guessed default tap.
      */
     private LLMDecision parseDecision(String response, int screenW,
-            int screenH, int imageW, int imageH) {
+            int screenH, int imageW, int imageH, UiTreePrompt tree) {
         if (response == null) {
             return LLMDecision.none(null);
         }
@@ -1165,15 +1279,10 @@ public class LLMClientService {
                 List<InputInjectionService.InputAction> steps = new ArrayList<>();
                 for (int i = 0; i < stepsArray.length() && steps.size() < MAX_BATCH_STEPS; i++) {
                     InputInjectionService.InputAction step =
-                            parseBatchStep(stepsArray.optJSONObject(i));
+                            parseBatchStep(stepsArray.optJSONObject(i), tree, sx, sy);
                     if (step == null) {
                         continue;
                     }
-                    step.x *= sx;
-                    step.y *= sy;
-                    step.endX *= sx;
-                    step.endY *= sy;
-                    step.deltaY *= sy;
                     steps.add(step);
                 }
                 if (!steps.isEmpty()) {
@@ -1206,6 +1315,10 @@ public class LLMClientService {
             }
 
             InputInjectionService.InputAction action;
+            // Tap-like actions may already be resolved to real screen pixels
+            // (node center or x/y fallback) by UiTreePrompt.resolvePoint; all
+            // other actions keep the image-to-screen scaling below.
+            boolean resolvedCoordinates = false;
             switch (actionType) {
                 case "ask_user":
                 case "ask":
@@ -1223,14 +1336,18 @@ public class LLMClientService {
                 }
 
                 case "tap":
-                case "click":
-                    if (!json.has("x") || !json.has("y")) {
-                        Log.w(TAG, "tap without coordinates, ignoring");
+                case "click": {
+                    UiTreePrompt.ResolvedPoint point =
+                            UiTreePrompt.resolvePoint(tree, json, sx, sy);
+                    if (point == null) {
+                        Log.w(TAG, "tap with invalid/missing node and no x/y, ignoring");
                         return LLMDecision.none(response);
                     }
-                    action = InputInjectionService.InputAction.tap(
-                            (float) json.getDouble("x"), (float) json.getDouble("y"));
+                    logNodeResolution("tap", point);
+                    action = InputInjectionService.InputAction.tap(point.x, point.y);
+                    resolvedCoordinates = true;
                     break;
+                }
 
                 case "swipe":
                     if (!json.has("x") || !json.has("y")
@@ -1244,14 +1361,20 @@ public class LLMClientService {
                             clampMs(json.optLong("durationMs", 300)));
                     break;
 
-                case "long_press":
-                    if (!json.has("x") || !json.has("y")) {
+                case "long_press": {
+                    UiTreePrompt.ResolvedPoint point =
+                            UiTreePrompt.resolvePoint(tree, json, sx, sy);
+                    if (point == null) {
+                        Log.w(TAG, "long_press with invalid/missing node and no x/y, ignoring");
                         return LLMDecision.none(response);
                     }
+                    logNodeResolution("long_press", point);
                     action = InputInjectionService.InputAction.longPress(
-                            (float) json.getDouble("x"), (float) json.getDouble("y"),
+                            point.x, point.y,
                             clampMs(json.optLong("durationMs", 800)));
+                    resolvedCoordinates = true;
                     break;
+                }
 
                 case "drag":
                 case "swipe_hold": {
@@ -1310,12 +1433,15 @@ public class LLMClientService {
 
                 case "double_tap":
                 case "doubletap": {
-                    if (!json.has("x") || !json.has("y")) {
-                        Log.w(TAG, "double_tap without coordinates, ignoring");
+                    UiTreePrompt.ResolvedPoint point =
+                            UiTreePrompt.resolvePoint(tree, json, sx, sy);
+                    if (point == null) {
+                        Log.w(TAG, "double_tap with invalid/missing node and no x/y, ignoring");
                         return LLMDecision.none(response);
                     }
-                    action = InputInjectionService.InputAction.doubleTap(
-                            (float) json.getDouble("x"), (float) json.getDouble("y"));
+                    logNodeResolution("double_tap", point);
+                    action = InputInjectionService.InputAction.doubleTap(point.x, point.y);
+                    resolvedCoordinates = true;
                     break;
                 }
 
@@ -1406,11 +1532,13 @@ public class LLMClientService {
 
             // The model saw the downscaled image; map coordinates back to the
             // real screen so injections land where the model intended.
-            action.x *= sx;
-            action.y *= sy;
-            action.endX *= sx;
-            action.endY *= sy;
-            action.deltaY *= sy;
+            if (!resolvedCoordinates) {
+                action.x *= sx;
+                action.y *= sy;
+                action.endX *= sx;
+                action.endY *= sy;
+                action.deltaY *= sy;
+            }
             return LLMDecision.action(action, response);
         } catch (Exception e) {
             Log.e(TAG, "Error parsing response", e);
@@ -1420,6 +1548,17 @@ public class LLMClientService {
 
     private static long clampMs(long value) {
         return Math.min(Math.max(value, 50), 10000);
+    }
+
+    /** Log how a tap-like action's coordinates were resolved. */
+    private static void logNodeResolution(String action, UiTreePrompt.ResolvedPoint point) {
+        if (point.fromNode) {
+            Log.i(TAG, action + " via UI tree node " + point.nodeIndex
+                    + " -> (" + point.x + ", " + point.y + ")");
+        } else if (point.nodeInvalid) {
+            Log.w(TAG, action + ": node did not resolve in the UI tree; "
+                    + "falling back to x/y");
+        }
     }
 
     public void release() {

@@ -691,6 +691,10 @@ public class AIPhoneAssistantService extends Service {
                 || mConsecutiveLlmErrors >= 1
                 || screenLoop
                 || actionLoop;
+        // WP2 Step 2.4: one UI-tree snapshot per analysis round. Disabled or
+        // empty dumps leave the screenshot-only path untouched; pause/confirm
+        // paths never dump because they do not call analyzeWithLLM.
+        String uiTree = dumpUiTreeForRound();
         mLLMClientService.analyzeScreen(screenshot,
                 screenW,
                 screenH,
@@ -698,6 +702,7 @@ public class AIPhoneAssistantService extends Service {
                 recentActionHistory(),
                 recentObservations(),
                 preferStrong,
+                uiTree,
                 new LLMClientService.LLMCallback() {
             @Override
             public void onDecision(LLMClientService.LLMDecision decision) {
@@ -751,6 +756,35 @@ public class AIPhoneAssistantService extends Service {
                 });
             }
         });
+    }
+
+    /**
+     * Capture the compact UI tree for the current analysis round (WP2 Step
+     * 2.4). Returns null when the setting is off, the backend fails, or the
+     * dump is empty, so the caller falls back to screenshot-only analysis.
+     * Runs on the capture thread once per analysis; failures never abort the
+     * round.
+     */
+    private String dumpUiTreeForRound() {
+        SharedPreferences prefs = LLMClientService.getPrefs(this);
+        if (!prefs.getBoolean(LLMClientService.KEY_USE_UI_TREE,
+                LLMClientService.DEFAULT_USE_UI_TREE)) {
+            return null;
+        }
+        long t0 = SystemClock.elapsedRealtime();
+        try {
+            String json = mBackend.dumpUiTree(Display.DEFAULT_DISPLAY);
+            long ms = SystemClock.elapsedRealtime() - t0;
+            if (json == null || json.trim().isEmpty()) {
+                Log.w(TAG, "UI tree dump empty (" + ms + " ms); using screenshot only");
+                return null;
+            }
+            Log.i(TAG, "UI tree dump: " + json.length() + " chars in " + ms + " ms");
+            return json;
+        } catch (Exception e) {
+            Log.w(TAG, "UI tree dump failed; using screenshot only", e);
+            return null;
+        }
     }
 
     private List<String> recentActionHistory() {
