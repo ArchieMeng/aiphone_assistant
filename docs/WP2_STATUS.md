@@ -1,7 +1,7 @@
 # WP2 实现状态与验证记录
 
 > 分支：`wip/WP2`（基于 `wip/wp1` / `3eb1477` 切出）
-> 最新提交：`b40de86`（Step 2.4 源码）；文档/CI 更新见 `9104f94` 及后续提交；**未合并、未推送上游 PR**
+> 最新提交：`3035047`（abort-sync 真机 bug 修复）；源码基线 `b40de86`（Step 2.4）；文档/CI 更新见 `9104f94` 及后续提交；**未合并、未推送上游 PR**
 > 计划原文见 [`WP2_PLAN.md`](WP2_PLAN.md)。
 > 工作区证据日志（未随仓库提交）：开发工作区 `.dsh-logs/wp2-logs/`（`baseline.md`、`step21-evidence.md`、`step22-evidence.md`、`step23-evidence.md`、`step24-evidence.md`、`step2c-evidence.md`、`local-delta.md`）。
 
@@ -20,10 +20,10 @@
 | Soong 模块构建 + R8 收缩（本地 `caihong` 树，`03c2a73`） | **PASS**：`BUILD_RC=0`，APK 489,101 B，sha256 `d0ee26afdf64768319de869f9f83b5670827224b585af78133de0f7c8e8f9137`（`r8`/`align`/`signapk`/`dexpreopt` 全部成功） |
 | Soong 构建覆盖 `b40de86`（Step 2.4） | **PASS**：`BUILD_RC=0`，APK 501,389 B，sha256 `8dd15d6b617382616ac71dac9ffc3960ac79acbdbb5c911114f5d90c2f681874`（增量构建；仅首次因 mtime 旧未重编资源，touch 后通过） |
 | Soong `with_litertlm=true` 配置 / 完整 `bash build.sh` | **NOT RUN**（仅验证 remote-only 模块 + R8） |
-| 真机冒烟（System / Shizuku / Root / standalone / overlay / UI tree） | **NOT RUN**（无 adb 设备连接） |
+| 真机冒烟（moto X40 / Android 17 / Shizuku 13.6.0 shell 模式） | **PASS（部分覆盖）**：standalone 安装/运行、Shizuku 后端、截屏、UI tree、节点点击、文本输入、open_app、expand_notifications、ask_user、打断/纠偏续跑/接管/继续/停止全部通过；发现并修复 abort 标志残留 bug（`3035047`）。Root 模式、LiteRT-LM 推理、System 模式仍未测（详见证据 `device-test-shizuku-20270101.md`） |
 | 产品镜像包含（`PRODUCT_PACKAGES += AIPhoneAssistant privapp-permissions-aiphoneassistant`） | **未配置**：模块可构建并安装到 `out/.../system_ext/priv-app/`，但本地 `caihong` `device.mk` 尚未列出，需单独补 device 集成 |
 
-> **结论**：WP2 代码、96 项单测、4 个 APK 变体构建，以及 `b40de86` 上的 Soong/R8 树内构建均已通过；**任何依赖真机运行时行为（Shizuku/Root/overlay/IME/UI tree 点击精度/ask_user 弹窗）的结论均未验证**，且 `with_litertlm=true` 树内配置、`device.mk` 的 `PRODUCT_PACKAGES` 仍需补齐。合并/发布前需补真机冒烟与产品集成。
+> **结论**：WP2 代码、96 项单测、4 个 APK 变体构建、`b40de86` 上的 Soong/R8 树内构建均已通过；moto X40（Android 17）上的 Shizuku standalone 真机冒烟（截屏/注入/UI tree/节点点击/文本/ask_user/打断/纠偏/接管/面板）已通过并修复 1 个真机 bug（`3035047`）。**Root 模式、LiteRT-LM 推理、System 模式仍未经真机验证**，`with_litertlm=true` 树内配置与 `device.mk` 的 `PRODUCT_PACKAGES` 仍需补齐。
 
 ## 2. 分步状态表
 
@@ -81,15 +81,31 @@ BUILD_TOOLS=/path/to/build-tools/37.0.0 tools/run-tests.sh
 
 `.github/workflows/build.yml` 已按 WP2 更新：JDK 25、build-tools `37.0.0`、运行 `tools/run-tests.sh`、缓存键纳入 `tools/fetch-shizuku.sh`/`tools/run-tests.sh`、构建并上传 4 个变体 + `.sha256` + 集成包，并在 `v*` tag 上发布。
 
+### 3.5 真机验证（moto X40 / Android 17 / Shizuku 13.6.0）
+
+2027-01-01 使用 standalone APK（remote，`versionName=15-standalone`）在 moto X40（`rtwo`，Android 17 / SDK 37，userdebug）上通过 Shizuku shell 模式（user service `com.android.aiphoneassistant:worker`）完成功能测试，mock OpenAI 服务经 `adb reverse` 接入。完整证据见工作区 `.dsh-logs/wp2-logs/device-test-shizuku-20270101.md` 与 `.dsh-logs/wp2-device-tests/shizuku/`。
+
+| 项目 | 结果 |
+|---|---|
+| Shizuku 后端连接/授权 | PASS（Settings 显示 `Shizuku (ready)`） |
+| 截屏（Shizuku worker） | PASS（首次瞬态失败后重试成功；非首次正常） |
+| UI 控件树 + 节点索引点击 | PASS（`tap node 13 -> (1005,192)` 打开 Settings；`node 26 -> (540,1442)` 打开任务对话框） |
+| 文本输入 | PASS（`ACTION_SET_TEXT` 将 EditText 设为 `hello world`，下一轮 UI tree 确认） |
+| open_app / expand_notifications / key_press | PASS（worker 内 `StatusBarManager` 展开通知栏；BACK 关闭对话框） |
+| ask_user | PASS（`AskUserActivity` 弹出、输入 `HomeWiFi`、下一轮 prompt 含答案） |
+| 打断/纠偏续跑/接管/继续/停止 | PASS（`TYPE_APPLICATION_OVERLAY` 降级打断条、三击对话框、`Resumed from pause with steering: go back home`、`Manual takeover`、`Resumed from pause`、Stop task） |
+| 发现并修复的 bug | **`3035047`**：守护型 Shizuku worker 残留上轮 `mAborted=true`，新任务首次点击返回 false（`Action aborted by interrupt`）；连接时 `syncAbortState` 修复，重装后复测 PASS |
+| 未验证 | Root 模式（设备无 su）、LiteRT-LM 推理、真实云端 LLM、System/priv-app 模式回归 |
+
 ## 4. 已知限制与风险
 
-1. **真机零验证**：全部 WP2 步骤均无 adb 设备（`adb devices` 为空），涉及 System 回归、Shizuku/Sui user service、Root `app_process` 与 provider 握手、standalone 安装、overlay/IME、通知 Continue、UI tree 实际点击精度、`ask_user` 后台拉起 Activity、任务确认弹窗的行为均未在硬件上验证。
+1. **真机验证范围**：已在 moto X40（Android 17，Shizuku 13.6.0 shell 模式）验证 standalone 安装与运行、Shizuku 后端、截屏、UI tree、节点点击、文本输入（ACTION_SET_TEXT）、open_app、expand_notifications、ask_user、打断/纠偏续跑/接管/继续/停止；并修复守护型 worker 残留 abort 标志的 bug（`3035047`）。**未验证**：System/priv-app 回归、Root 模式（该机无 su）、LiteRT-LM 本地推理、真实云端 LLM、Shizuku root 启动、Sui、老 Android、通知 Continue 的实际点击（接管/继续通过打断条与对话框验证）。
 2. **Soong/R8 覆盖范围有限**：`b40de86` 已在本地 `caihong` 树通过 `m AIPhoneAssistant`（`BUILD_RC=0`，含 R8 收缩、签名与 dexpreopt）；但 `with_litertlm=true` 的 Soong 配置与完整 `bash build.sh` 尚未在树内重跑。此外模块构建不等于镜像包含：本地 `caihong` `device.mk` 尚未加入 `PRODUCT_PACKAGES += AIPhoneAssistant privapp-permissions-aiphoneassistant`，需 device 侧补充后完整镜像才会带上该应用。
-3. **Shizuku 运行时未验证**：adb 启动（shell uid）时依赖 ROM 给 shell 授予 `READ_FRAME_BUFFER`/`INJECT_EVENTS`/`CAPTURE_VIDEO_OUTPUT`；user service 无无障碍连接（文本输入/UI tree 优先应用进程无障碍）；权限弹窗、重连与 APK 更新后的重建行为依赖 Shizuku 版本。
+3. **Shizuku 运行时**：moto X40 上已验证 shizuku_server（shell 启动）+ 权限授权 + user service 连接与跨任务复用；发现首次 capture 偶发 `ApplicationSharedMemory not initialized`（约 0.5s 后重试成功），Shizuku 下 mirror fallback 因 `packageName must match the owner uid` 不可用（主路径可用）；`wait` 动作执行期间打断条不可触摸导致三击困难（建议保留可触摸）；无障碍服务在弹窗切换时偶发短暂重连（一轮退回纯截图后恢复）。其他 ROM/Sui/root 启动行为仍需验证。
 4. **Root 运行时未验证**：`su` 路径发现（Lineage userdebug / Magisk / KernelSU 布局差异）、`ContentResolver.call` 到 `PrivilegedBridgeProvider` 的握手、hidden-API 豁免在 `app_process` 中的行为均需真机确认；失败时 `Auto` 模式下按选择器规则回退。
-5. **Overlay / IME**：standalone 依赖 “Display over other apps”；focusable `TYPE_APPLICATION_OVERLAY` 中 IME resize/insets、降级打断条在刘海/横屏下的位置与焦点归还尚未真机确认。Android 13+ 未授予 `POST_NOTIFICATIONS` 时通知 Continue 可能不可见（对话列表会请求该权限）。
+5. **Overlay / IME**：moto X40 上已验证 `TYPE_APPLICATION_OVERLAY` 降级打断条与对话框（`Confirm dialog shown (mode=app_overlay)`）、纠偏输入框（AOSP LatinIME）、`Steer & resume`/`Keep going`/`Take over`/`Stop task` 与三击重开对话框；IME resize/insets 在键盘弹出时正常（对话框上移）。通知 Continue 的实际点击、刘海/横屏、焦点归还（任务结束后回 ChatActivity）仍需更多设备验证；Android 13+ 未授予 `POST_NOTIFICATIONS` 时通知 Continue 可能不可见。
 6. **UI tree 依赖无障碍服务**：Shizuku/Root worker 进程无无障碍连接，若未启用应用内无障碍服务，`dumpUiTree` 返回空树，自动降级回纯截图路径；提示词最多 60 个节点，`node` 仅支持 tap 类动作，越界/无效索引回退 `x`/`y` 或忽略。
-7. **`ask_user` / 任务确认**：后台拉起 `AskUserActivity` 可能被部分 ROM 的 BAL 策略拦截（超时/暂停/停止会清理，不会永久挂起）；任务确认意图检查 6s 超时后失败开放（直接开始任务）；`requestPlan` 路径当前仅在防御性空计划分支可达。
+7. **`ask_user` / 任务确认**：moto X40 上 `AskUserActivity` 后台拉起、输入答案并回传 observation 已验证通过；任务确认（intent check 返回 `needs_confirmation=false` 直接开始）已验证；需确认弹窗/计划与 `requestPlan` 分支、以及部分 ROM 的 BAL 拦截策略仍需验证。
 8. **LiteRT-LM 0.21.0 / NPU**：LiteRT-LM 远端路径已构建验证；NPU 仅固定/校验了官方 `litert-npu-runtime-qualcomm:2.5.0` 下载（`--dispatch-only`），真机 QNN/QAIRT 驱动版本与 NPU 推理未验证；旧驱动会自动回退 GPU/CPU。
 9. **构建/环境注意**：LiteRT-LM 需 JDK 25 + build-tools ≥ 37（Java 25 字节码）；remote-only 可 JDK 21+；`d8`/`apksigner` 依赖 `PATH` 上的 `java`；首次构建/测试需联网下载固定输入（缓存于 `.cache/`，`libs/` gitignored）。
 10. **本地树同步 / 产品集成**：`packages/apps/AIPhoneAssistant` 已同步到 `b40de86` 并完成增量树内模块构建；`device/oneplus/caihong/device.mk` 的 `PRODUCT_PACKAGES += AIPhoneAssistant privapp-permissions-aiphoneassistant` 尚未加入，需 device 侧另行补充。
@@ -121,7 +137,8 @@ PATH=$JDK25/bin:$PATH JAVAC=$JDK25/bin/javac BUILD_TOOLS=$BUILD_TOOLS WITH_LITER
 
 ## 6. 合并前检查清单
 
-- [ ] 真机冒烟：System 回归（截屏/注入/面板/文本/打断/纠偏/接管）；Shizuku（官方 app / Sui，shell 与 root 启动，授权/拒绝/重连）；Root（userdebug su / Magisk / KernelSU，授权超时/拒绝、app 退出清理）；standalone 安装与 overlay 权限。
+- [x] 真机冒烟（Shizuku shell，moto X40 Android 17）：standalone 安装、授权、截屏、UI tree、节点点击、文本输入、open_app、expand_notifications、ask_user、打断/纠偏/接管/继续/停止、overlay 降级（见 §3.5）。
+- [ ] 真机冒烟（剩余）：System 回归；Shizuku（Sui、root 启动、拒绝/重连）；Root（userdebug su / Magisk / KernelSU、授权超时/拒绝、app 退出清理）；LiteRT-LM 推理；真实云端 LLM；通知 Continue 点击；刘海/横屏。
 - [ ] Soong/R8：`b40de86` 已通过（`BUILD_RC=0`；含 `Android.bp`、`libs/shizuku/Android.bp`、`proguard.flags`）；仍需验证 `with_litertlm` Soong config 与 `WITH_LITERTLM=1` 树内构建。
 - [ ] 产品集成：`device/oneplus/caihong/device.mk` 加入 `PRODUCT_PACKAGES += AIPhoneAssistant privapp-permissions-aiphoneassistant`，确认完整镜像包含应用与权限 XML。
 - [ ] UI tree：真机确认 `UI tree dump`、`node` 点击落点与关闭开关后的行为。
