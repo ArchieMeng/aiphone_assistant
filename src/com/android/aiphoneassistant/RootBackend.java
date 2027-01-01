@@ -328,6 +328,7 @@ public final class RootBackend extends RemoteWorkerBackend {
                 return false;
             }
             mWorker = worker;
+            syncAbortState(worker);
             mPendingToken = null;
             mStatus = "Root (ready, uid=" + uid + ", pid=" + pid + ")";
             mStateLock.notifyAll();

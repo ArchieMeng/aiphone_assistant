@@ -145,6 +145,26 @@ abstract class RemoteWorkerBackend implements PrivilegedBackend {
         return mAborted.get();
     }
 
+    /**
+     * Push the current abort flag to a newly connected worker binder.
+     *
+     * <p>Daemon workers (Shizuku user service) outlive one task: the previous
+     * task's teardown calls {@code setAborted(true)}, and the next task may
+     * call {@code setAborted(false)} before the binder has reconnected. Without
+     * this sync the worker would reject every gesture (stale abort flag) until
+     * the process restarts.
+     */
+    protected void syncAbortState(IPrivilegedWorker worker) {
+        if (worker == null) {
+            return;
+        }
+        try {
+            worker.setAborted(mAborted.get());
+        } catch (RemoteException | RuntimeException e) {
+            onRemoteCallFailed("setAborted(sync)", e);
+        }
+    }
+
     @Override
     public boolean executeAction(InputInjectionService.InputAction action) {
         if (action == null || mAborted.get()) {

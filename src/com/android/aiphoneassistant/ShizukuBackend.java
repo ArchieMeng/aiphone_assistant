@@ -151,6 +151,9 @@ public final class ShizukuBackend extends RemoteWorkerBackend {
                     Log.w(TAG, "Cannot link to user-service binder death", e);
                 }
                 mWorker = IPrivilegedWorker.Stub.asInterface(service);
+                // The user service is a daemon that may have kept the abort
+                // flag from the previous task's teardown; reset it on connect.
+                syncAbortState(mWorker);
                 mBinding = false;
                 mBound = true;
                 mMainHandler.removeCallbacks(mConnectTimeout);
